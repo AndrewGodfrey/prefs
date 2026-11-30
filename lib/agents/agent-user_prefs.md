@@ -47,7 +47,8 @@ wrap. Don't leave it for me to notice.
 
 Harness "question" tools often hide drafts or options shown only in reasoning or pre-tool text. When options take
 more than a line each to explain, skip the question tool: put them in the final reply and end the turn. For a
-proposed file change, making the change is often the clearest presentation, since I review every edit.
+proposed file change, making the change is often the clearest presentation, since I see every edit, and a concrete change is
+easier to judge than a description of one.
 
 ## Agent interaction
 
