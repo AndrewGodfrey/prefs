@@ -6,11 +6,11 @@ BeforeAll {
 
 Describe "sessionWorkstream" {
     Context "Set-SessionWorkstreamId" {
-        It "writes the id to <dir>/<sessionId>.txt" {
+        It "writes the id to the session's .json record" {
             $dir = "TestDrive:\set-write"
             Set-SessionWorkstreamId 'myproj-123' -SessionId $script:sid -WorkstreamDir $dir
 
-            Get-Content "$dir\$($script:sid).txt" -Raw | Should -Be 'myproj-123'
+            (Get-Content "$dir\$($script:sid).json" -Raw | ConvertFrom-Json).workstreamId | Should -Be 'myproj-123'
         }
 
         It "overwrites a previous id" {
@@ -18,7 +18,7 @@ Describe "sessionWorkstream" {
             Set-SessionWorkstreamId 'first' -SessionId $script:sid -WorkstreamDir $dir
             Set-SessionWorkstreamId 'second' -SessionId $script:sid -WorkstreamDir $dir
 
-            Get-Content "$dir\$($script:sid).txt" -Raw | Should -Be 'second'
+            Read-SessionWorkstreamId $script:sid $dir | Should -Be 'second'
         }
 
         It "clears the id when given an empty string" {
@@ -26,7 +26,18 @@ Describe "sessionWorkstream" {
             Set-SessionWorkstreamId 'x' -SessionId $script:sid -WorkstreamDir $dir
             Set-SessionWorkstreamId '' -SessionId $script:sid -WorkstreamDir $dir
 
+            Read-SessionWorkstreamId $script:sid $dir | Should -Be ''
+            Test-Path "$dir\$($script:sid).json" | Should -BeFalse
+        }
+
+        It "replaces a legacy .txt with the .json record" {
+            $dir = "TestDrive:\set-migrate"
+            New-Item -ItemType Directory $dir | Out-Null
+            Set-Content "$dir\$($script:sid).txt" 'old' -NoNewline
+            Set-SessionWorkstreamId 'new' -SessionId $script:sid -WorkstreamDir $dir
+
             Test-Path "$dir\$($script:sid).txt" | Should -BeFalse
+            Read-SessionWorkstreamId $script:sid $dir | Should -Be 'new'
         }
 
         It "throws when no session id is available" {
@@ -38,27 +49,12 @@ Describe "sessionWorkstream" {
             $dir = "TestDrive:\set-default"
             Set-SessionWorkstreamId 'myproj-2' -WorkstreamDir $dir
 
-            Get-Content "$dir\from-helper.txt" -Raw | Should -Be 'myproj-2'
+            Read-SessionWorkstreamId 'from-helper' $dir | Should -Be 'myproj-2'
         }
 
         It "rejects a session id that could escape the workstream dir" {
             { Set-SessionWorkstreamId 'x' -SessionId '..\evil' -WorkstreamDir "TestDrive:\set-evil" } | Should -Throw '*Invalid session id*'
-            Test-Path "TestDrive:\evil.txt" | Should -BeFalse
-        }
-
-        It "prunes ids older than the retention period, keeping recent ones" {
-            $dir = "TestDrive:\set-prune"
-            New-Item -ItemType Directory $dir | Out-Null
-            Set-Content "$dir\old-session.txt" 'old'
-            Set-Content "$dir\recent-session.txt" 'recent'
-            (Get-Item "$dir\old-session.txt").LastWriteTime = (Get-Date).AddDays(-31)
-            (Get-Item "$dir\recent-session.txt").LastWriteTime = (Get-Date).AddDays(-29)
-
-            Set-SessionWorkstreamId 'new' -SessionId $script:sid -WorkstreamDir $dir
-
-            Test-Path "$dir\old-session.txt"    | Should -BeFalse
-            Test-Path "$dir\recent-session.txt" | Should -BeTrue
-            Test-Path "$dir\$($script:sid).txt" | Should -BeTrue
+            Test-Path "TestDrive:\evil.json" | Should -BeFalse
         }
     }
 
@@ -70,8 +66,36 @@ Describe "sessionWorkstream" {
             Read-SessionWorkstreamId $script:sid $dir | Should -Be 'myproj-123'
         }
 
+        It "reads a legacy .txt" {
+            $dir = "TestDrive:\read-legacy"
+            New-Item -ItemType Directory $dir | Out-Null
+            Set-Content "$dir\$($script:sid).txt" 'myproj-old' -NoNewline
+
+            Read-SessionWorkstreamId $script:sid $dir | Should -Be 'myproj-old'
+        }
+
         It "returns empty when the session has no id" {
             Read-SessionWorkstreamId $script:sid "TestDrive:\read-none" | Should -Be ''
+        }
+
+        It "returns empty when the record holds no workstream id" {
+            $dir = "TestDrive:\read-noid"
+            New-Item -ItemType Directory $dir | Out-Null
+            Set-Content "$dir\$($script:sid).json" '{"harness": "claude"}'
+
+            Read-SessionWorkstreamId $script:sid $dir | Should -Be ''
+        }
+
+        It "returns empty for a malformed record: <content>" -ForEach @(
+            @{ content = '{not json' }
+            @{ content = '[1, 2]' }
+            @{ content = '{"workstreamId": 7}' }
+        ) {
+            $dir = "TestDrive:\read-malformed-$([guid]::NewGuid())"
+            New-Item -ItemType Directory $dir | Out-Null
+            Set-Content "$dir\$($script:sid).json" $content
+
+            Read-SessionWorkstreamId $script:sid $dir | Should -Be ''
         }
 
         It "returns empty when the session id is missing or invalid" {
@@ -81,8 +105,7 @@ Describe "sessionWorkstream" {
 
         It "shows only the first line and strips control characters" {
             $dir = "TestDrive:\read-sanitize"
-            New-Item -ItemType Directory $dir | Out-Null
-            Set-Content "$dir\$($script:sid).txt" "a`e[31mb`tc`r`nsecond line" -NoNewline
+            Set-SessionWorkstreamId "a`e[31mb`tc`r`nsecond line" -SessionId $script:sid -WorkstreamDir $dir
 
             Read-SessionWorkstreamId $script:sid $dir | Should -Be 'a[31mbc'
         }
@@ -98,6 +121,12 @@ Describe "sessionWorkstream" {
     }
 
     Context "Get-SessionWorkstreamDir" {
+        It "is the dir sessionRecord.py writes to by default" {
+            $cliDir = python "$PSScriptRoot/sessionRecord/sessionRecord.py" dir
+
+            $cliDir | Should -Be (Get-SessionWorkstreamDir)
+        }
+
         It "is an absolute path in this repo's auto dir, whichever script calls it" {
             Push-Location $env:TEMP
             try {
