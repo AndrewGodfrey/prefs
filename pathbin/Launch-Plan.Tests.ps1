@@ -1156,7 +1156,7 @@ Describe "handleFreshRowKey" {
             return @{
                 kind = 'fresh'; entry = $entry; db = $db; phase = 'implement'; nextStep = 'Step 1: first'
                 harness = $harness
-                phaseLabel = "implement Step 1: first · $wf"
+                phaseLabel = "implement · $wf"
                 workflowList = $wfList; workflowIndex = $wfList.IndexOf($wf)
                 harnessList = $hList; harnessIndex = $hList.IndexOf($harness)
             }
@@ -2081,7 +2081,7 @@ Describe "openProject" {
         $script:pickerItems[0].phaseLabel | Should -Be 'implement · tick-tock'
     }
 
-    It "the phase label includes the next-step pointer and the declared workflow, when set" {
+    It "the phase label names the declared workflow, with the next-step pointer in its own field" {
         $plan = "$script:plansRoot/phase-full.md"
         Set-Content $plan @("---", "current-unit:", "  first: `"Step 1: first`"", "  state: ready-to-implement",
                             "workflow: branch-review", "---", "# phase-full", "", "## Step 1: first")
@@ -2092,7 +2092,8 @@ Describe "openProject" {
 
         openProject $db $entry @()
 
-        $script:pickerItems[0].phaseLabel | Should -Be 'implement Step 1: first · branch-review'
+        $script:pickerItems[0].phaseLabel | Should -Be 'implement · branch-review'
+        $script:pickerItems[0].nextStep   | Should -Be 'Step 1: first'
     }
 
     It "a skeleton with no steps: the plan intent, because there is no next step to refine" {
@@ -2968,7 +2969,7 @@ Describe "getShortId" {
 Describe "buildLaunchRowLabel" {
     BeforeAll {
         function newFreshLabelRow {
-            return @{ kind = 'fresh'; harness = 'claude'; phaseLabel = 'refine Step 1: x · tick-tock' }
+            return @{ kind = 'fresh'; harness = 'claude'; phaseLabel = 'refine · tick-tock'; nextStep = 'Step 1: x' }
         }
     }
 
@@ -3004,11 +3005,33 @@ Describe "buildLaunchRowLabel" {
         $label | Should -Not -Match "`n"
     }
 
-    It "a fresh row with no model list names the phase and the harness" {
+    It "a fresh row with no model list names the phase, the harness and the next step" {
         $label = buildLaunchRowLabel (newFreshLabelRow)
 
-        $label | Should -Match ([regex]::Escape('refine Step 1: x · tick-tock'))
+        $label | Should -Match ([regex]::Escape('refine · tick-tock'))
         $label | Should -Match 'claude'
+        $label | Should -Match ([regex]::Escape('Step 1: x'))
+    }
+
+    It "a fresh row with no next step omits it, leaving no trailing separator" {
+        $row = newFreshLabelRow
+        $row.nextStep = ''
+
+        buildLaunchRowLabel $row | Should -Be '(start fresh session)   refine · tick-tock   claude'
+    }
+
+    It "a fresh row puts the step title last, so a long one crowds out nothing but itself" {
+        $row = newFreshLabelRow
+        $row.nextStep   = 'Step 14: a step title long enough to fill the line on its own'
+        $row.modelList  = @([pscustomobject]@{ displayName = 'Opus'; model = 'Opus'; relativeCost = 5 })
+        $row.modelIndex = 0
+
+        $label = buildLaunchRowLabel $row
+
+        # The model field is what the ←/→ keys act on, so it has to survive truncation at the width
+        # of the terminal: everything of fixed length comes before the one unbounded field.
+        $label.IndexOf('Opus') | Should -BeLessThan $label.IndexOf('Step 14')
+        $label | Should -BeLike '*Step 14: a step title long enough to fill the line on its own'
     }
 
     It "a fresh row with a chosen model names it and its relative cost" {
@@ -3018,7 +3041,7 @@ Describe "buildLaunchRowLabel" {
 
         $label = buildLaunchRowLabel $row
 
-        $label | Should -Match ([regex]::Escape('refine Step 1: x · tick-tock'))
+        $label | Should -Match ([regex]::Escape('refine · tick-tock'))
         $label | Should -Match 'Opus'
         $label | Should -Match 'cost x5'
     }

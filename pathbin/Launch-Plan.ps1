@@ -490,11 +490,11 @@ function getHeadlessSessionInstruction {
            "written into the step body, the step is done; if it has an implement half, record it in the step body as " +
            "a follow-up. End the turn with a short closing message naming what you stopped on if anything went wrong."
 }
-# The fresh row's label: what a phase-driven launch key will actually do, so the row doubles as the
-# check that the plan is in the state you thought, rather than a name you have to look up.
-function getFreshRowPhaseLabel([string] $phase, [string] $nextStep, [string] $workflow) {
+# The fixed-length part of the fresh row's label: what a phase-driven launch key will actually do, so
+# the row doubles as the check that the plan is in the state you thought. The next-step pointer is not
+# in here — it's the row's one unbounded field, and buildLaunchRowLabel puts it last.
+function getFreshRowPhaseLabel([string] $phase, [string] $workflow) {
     $workflowName = if ($workflow) { $workflow } else { 'tick-tock' }
-    if ($nextStep) { return "$phase $nextStep · $workflowName" }
     return "$phase · $workflowName"
 }
 
@@ -557,8 +557,10 @@ function resumeWasRefused($entry, [string] $sid, [datetime] $launchedAt) {
 
 # One row of the launch picker. A session row is its short id, its start→last-active times, and what
 # it accomplished (its closing statement, or its first prompt when it never answered); the fresh row
-# carries the phase label (what a launch key will do) and, when the harness has a model list, the
-# cyclable model (‹ ›, i.e. ←/→).
+# carries the phase label (what a launch key will do), the cyclable model when the harness has a model
+# list (‹ ›, i.e. ←/→), and then the next-step pointer. The pointer goes last because a step title has
+# no length limit: ahead of the model field it pushes it past the console width, where the picker
+# truncates the line and the field you came to change is the part that disappears.
 function buildLaunchRowLabel($row) {
     if ($row.kind -ne 'fresh') {
         $text = if ($row.info.accomplished) { $row.info.accomplished } else { $row.info.summary }
@@ -569,10 +571,14 @@ function buildLaunchRowLabel($row) {
         if ($row.info.startedAt) { $when = "$($row.info.startedAt.ToString('yyyy-MM-dd HH:mm')) → $when" }
         return "$(getShortId $row.info.sid)  $when  $text"
     }
-    if (-not $row.modelList) { return "(start fresh session)   $($row.phaseLabel)   $($row.harness)" }
-    $choice     = $row.modelList[$row.modelIndex]
-    $modelLabel = if ($choice.model) { "$($choice.displayName)  (cost x$($choice.relativeCost))" } else { $choice.displayName }
-    return "(start fresh session)   $($row.phaseLabel)   $($row.harness): $modelLabel  ‹ ›"
+    $label = "(start fresh session)   $($row.phaseLabel)   $($row.harness)"
+    if ($row.modelList) {
+        $choice     = $row.modelList[$row.modelIndex]
+        $modelLabel = if ($choice.model) { "$($choice.displayName)  (cost x$($choice.relativeCost))" } else { $choice.displayName }
+        $label     += ": $modelLabel  ‹ ›"
+    }
+    if ($row.nextStep) { $label += "   $($row.nextStep)" }
+    return $label
 }
 
 # The short form of a session id: its first 8 characters, the form a user names sessions by. A
@@ -614,7 +620,7 @@ function openProject($db, $entry, $liveSessionIds, [string] $launchKey = 'Enter'
     $harnessIndex   = $harnessOptions.IndexOf($entry.harness)
     if ($harnessIndex -lt 0) { $harnessIndex = 0 }
     $freshRow = @{ kind = 'fresh'; harness = $entry.harness
-                   phaseLabel = getFreshRowPhaseLabel $phase $planState.First $effectiveWorkflow
+                   phaseLabel = getFreshRowPhaseLabel $phase $effectiveWorkflow
                    entry = $entry; db = $db; phase = $phase; nextStep = $planState.First
                    workflowList = $workflowList; workflowIndex = $workflowList.IndexOf($effectiveWorkflow)
                    harnessList = $harnessOptions; harnessIndex = $harnessIndex }
@@ -1676,7 +1682,7 @@ function handleFreshRowKey($row, $key) {
             if (advanceFreshRowField $row 'workflow' 1) {
                 $wf = $row.workflowList[$row.workflowIndex]
                 writeWorkflow $row.entry.planFile $row.entry.cwd $wf
-                $row.phaseLabel = getFreshRowPhaseLabel $row.phase $row.nextStep $wf
+                $row.phaseLabel = getFreshRowPhaseLabel $row.phase $wf
                 return $true
             }
         }

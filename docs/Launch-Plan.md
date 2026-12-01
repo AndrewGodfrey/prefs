@@ -116,9 +116,12 @@ In `step-review` and `branch-review` the `refine` prompt asks for the implementa
 there doesn't stop at the phase boundary. Each phase's prompt is handed the plan's `workflow`, so a
 later phase can vary with the mode the same way.
 
-The fresh row's label (`getFreshRowPhaseLabel`) names the phase, the next-step pointer (when set) and
-the workflow — e.g. `implement Step 9: The launch UI · branch-review` — so it doubles as the check
-that the plan is in the state you thought before you commit to a launch.
+The fresh row's label (`buildLaunchRowLabel`) is the phase and the workflow (`getFreshRowPhaseLabel`),
+the harness and its inline fields, and then the next-step pointer when one is set — e.g.
+`(start fresh session)   implement · branch-review   claude: Sonnet  (cost x1)  ‹ ›   Step 9: The launch UI`
+— so it doubles as the check that the plan is in the state you thought before you commit to a launch.
+The pointer is last because a step title has no length limit, and the picker truncates a label that
+overflows the console width: anything after the title would be the part that vanishes.
 
 Every launch goes through the same picker (`pickFromList`), even with zero sessions — the
 "(start fresh session)" row is always present, so its inline fields are always reachable. For
