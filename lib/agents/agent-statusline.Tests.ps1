@@ -281,39 +281,40 @@ Describe "claude-statusline" {
         }
     }
 
-    Context "CL_PLAN_FILE display" {
-        # CL_PLAN_FILE names the active plan in a real session — save/restore, don't just unset.
-        BeforeEach { $script:savedEnv = Save-Env @('CL_PLAN_FILE') }
-        AfterEach  { Restore-Env $script:savedEnv }
+    Context "plan display" {
+        BeforeAll {
+            # The plan comes from the session's record; each test gives session 'sess-1' its own.
+            function planStatusLine([string] $name, [string] $content) {
+                $dir = (New-Item -ItemType Directory "TestDrive:\records-$([guid]::NewGuid())").FullName
+                @{ planFile = (writePlanFile $name $content) } | ConvertTo-Json | Set-Content "$dir\sess-1.json"
+                Get-StatusLineString @{ cwd = $env:TEMP; session_id = 'sess-1' } $script:now -NoCwd -WorkstreamDir $dir
+            }
+        }
 
         It "shows the plan name (no extension) prefixed with its stage" {
-            $env:CL_PLAN_FILE = writePlanFile 'myplan-upgrade.md' "# Title`r`n`r`nbody`r`n"
-            $out = Get-StatusLineString @{ cwd = $env:TEMP } $script:now -NoCwd
+            $out = planStatusLine 'myplan-upgrade.md' "# Title`r`n`r`nbody`r`n"
             $out | Should -Match 'planning:myplan-upgrade'
             $out | Should -Not -Match 'myplan-upgrade\.md'
         }
 
         It "shows 'refining:' when the plan's state is ready-to-refine" {
-            $env:CL_PLAN_FILE = writePlanFile 'refine-plan.md' "---`r`ncurrent-step:`r`n  state: ready-to-refine`r`n---`r`n"
-            $out = Get-StatusLineString @{ cwd = $env:TEMP } $script:now -NoCwd
-            $out | Should -Match 'refining:refine-plan'
+            planStatusLine 'refine-plan.md' "---`r`ncurrent-step:`r`n  state: ready-to-refine`r`n---`r`n" |
+                Should -Match 'refining:refine-plan'
         }
 
         It "shows 'coding:' when the plan's state is ready-to-implement" {
-            $env:CL_PLAN_FILE = writePlanFile 'coding-plan.md' "---`r`ncurrent-step:`r`n  state: ready-to-implement`r`n---`r`n"
-            $out = Get-StatusLineString @{ cwd = $env:TEMP } $script:now -NoCwd
-            $out | Should -Match 'coding:coding-plan'
+            planStatusLine 'coding-plan.md' "---`r`ncurrent-step:`r`n  state: ready-to-implement`r`n---`r`n" |
+                Should -Match 'coding:coding-plan'
         }
 
         It "shows 'reviewing:' when the plan's state is ready-for-user-review" {
-            $env:CL_PLAN_FILE = writePlanFile 'review-plan.md' "---`r`ncurrent-step:`r`n  state: ready-for-user-review`r`n---`r`n"
-            $out = Get-StatusLineString @{ cwd = $env:TEMP } $script:now -NoCwd
-            $out | Should -Match 'reviewing:review-plan'
+            planStatusLine 'review-plan.md' "---`r`ncurrent-step:`r`n  state: ready-for-user-review`r`n---`r`n" |
+                Should -Match 'reviewing:review-plan'
         }
 
-        It "shows no plan segment when CL_PLAN_FILE is unset" {
-            Remove-Item Env:\CL_PLAN_FILE -ErrorAction SilentlyContinue
-            $out = Get-StatusLineString @{ cwd = $env:TEMP } $script:now -NoCwd
+        It "shows no plan segment when the session's record names no plan" {
+            $dir = (New-Item -ItemType Directory "TestDrive:\records-none" -Force).FullName
+            $out = Get-StatusLineString @{ cwd = $env:TEMP; session_id = 'sess-1' } $script:now -NoCwd -WorkstreamDir $dir
             $out | Should -Not -Match 'planning:|refining:|coding:|reviewing:'
         }
     }

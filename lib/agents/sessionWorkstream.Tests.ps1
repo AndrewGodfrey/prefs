@@ -120,6 +120,86 @@ Describe "sessionWorkstream" {
         }
     }
 
+    Context "Set-SessionRecord" {
+        It "writes the given fields" {
+            $dir = "TestDrive:\rec-write"
+            Set-SessionRecord -PlanFile 'C:/plans/myplan.md' -Harness 'claude' -SessionId $script:sid -WorkstreamDir $dir
+
+            $record = Get-Content "$dir\$($script:sid).json" -Raw | ConvertFrom-Json
+            $record.planFile | Should -Be 'C:/plans/myplan.md'
+            $record.harness  | Should -Be 'claude'
+        }
+
+        It "leaves fields it isn't given alone" {
+            $dir = "TestDrive:\rec-partial"
+            Set-SessionWorkstreamId 'myproj-1' -SessionId $script:sid -WorkstreamDir $dir
+            Set-SessionRecord -PlanFile 'C:/plans/a.md' -SessionId $script:sid -WorkstreamDir $dir
+            Set-SessionRecord -Harness 'pi' -SessionId $script:sid -WorkstreamDir $dir
+
+            $record = Get-Content "$dir\$($script:sid).json" -Raw | ConvertFrom-Json
+            $record.workstreamId | Should -Be 'myproj-1'
+            $record.planFile     | Should -Be 'C:/plans/a.md'
+            $record.harness      | Should -Be 'pi'
+        }
+
+        It "defaults to the current agent session" {
+            Mock Get-CurrentAgentSessionId { 'from-helper' }
+            $dir = "TestDrive:\rec-default"
+            Set-SessionRecord -PlanFile 'C:/plans/b.md' -WorkstreamDir $dir
+
+            Get-SessionPlanFile -SessionId 'from-helper' -WorkstreamDir $dir | Should -Be 'C:/plans/b.md'
+        }
+
+        It "throws when no session id is available" {
+            { Set-SessionRecord -Harness 'x' -SessionId '' -WorkstreamDir "TestDrive:\rec-nosid" } | Should -Throw '*session id*'
+        }
+
+        It "throws when the CLI rejects the session id" {
+            { Set-SessionRecord -Harness 'x' -SessionId '..\evil' -WorkstreamDir "TestDrive:\rec-evil" } | Should -Throw '*Invalid session id*'
+        }
+    }
+
+    Context "Get-SessionPlanFile" {
+        It "returns the plan the record names" {
+            $dir = "TestDrive:\plan-record"
+            Set-SessionRecord -PlanFile 'C:/plans/fromRecord.md' -SessionId $script:sid -WorkstreamDir $dir
+
+            Get-SessionPlanFile -SessionId $script:sid -WorkstreamDir $dir | Should -Be 'C:/plans/fromRecord.md'
+        }
+
+        It "returns nothing when the record names no plan, whatever CL_PLAN_FILE says" {
+            $dir = "TestDrive:\plan-noplan"
+            Set-SessionRecord -Harness 'claude' -SessionId $script:sid -WorkstreamDir $dir
+            $saved = Save-Env @('CL_PLAN_FILE')
+            try {
+                $env:CL_PLAN_FILE = 'C:/plans/fromEnv.md'
+                Get-SessionPlanFile -SessionId $script:sid -WorkstreamDir $dir | Should -BeNullOrEmpty
+            } finally { Restore-Env $saved }
+        }
+
+        It "returns nothing for a missing, malformed or invalid session: <case>" -ForEach @(
+            @{ case = 'no session id'; sessionId = '';         content = $null }
+            @{ case = 'invalid id';    sessionId = '..\x';     content = $null }
+            @{ case = 'no record';     sessionId = 'norecord'; content = $null }
+            @{ case = 'bad json';      sessionId = 'badjson';  content = '{not json' }
+            @{ case = 'not a string';  sessionId = 'notstr';   content = '{"planFile": 7}' }
+        ) {
+            $dir = "TestDrive:\plan-none-$([guid]::NewGuid())"
+            New-Item -ItemType Directory $dir | Out-Null
+            if ($content) { Set-Content "$dir\$sessionId.json" $content }
+
+            Get-SessionPlanFile -SessionId $sessionId -WorkstreamDir $dir | Should -BeNullOrEmpty
+        }
+
+        It "defaults to the current agent session" {
+            Mock Get-CurrentAgentSessionId { 'from-helper' }
+            $dir = "TestDrive:\plan-default"
+            Set-SessionRecord -PlanFile 'C:/plans/c.md' -SessionId 'from-helper' -WorkstreamDir $dir
+
+            Get-SessionPlanFile -WorkstreamDir $dir | Should -Be 'C:/plans/c.md'
+        }
+    }
+
     Context "Get-SessionWorkstreamDir" {
         It "is the dir sessionRecord.py writes to by default" {
             $cliDir = python "$PSScriptRoot/sessionRecord/sessionRecord.py" dir
@@ -152,6 +232,20 @@ Describe "sessionWorkstream" {
             & "$PSScriptRoot/../../pathbin/Set-SessionWorkstreamId.ps1" 'myproj-3' -WorkstreamDir $dir
 
             Read-SessionWorkstreamId 'from-helper' $dir | Should -Be 'myproj-3'
+        }
+        It "Set-SessionRecord and Get-SessionPlanFile round-trip a plan" {
+            $dir = (New-Item -ItemType Directory "TestDrive:\wrapper-record").FullName
+            & "$PSScriptRoot/../../pathbin/Set-SessionRecord.ps1" -PlanFile 'C:/plans/w.md' -SessionId $script:sid -WorkstreamDir $dir
+
+            & "$PSScriptRoot/../../pathbin/Get-SessionPlanFile.ps1" -SessionId $script:sid -WorkstreamDir $dir | Should -Be 'C:/plans/w.md'
+        }
+
+        It "Set-SessionRecord defaults to the current agent session" {
+            Mock Get-CurrentAgentSessionId { 'from-helper' }
+            $dir = (New-Item -ItemType Directory "TestDrive:\wrapper-record-default").FullName
+            & "$PSScriptRoot/../../pathbin/Set-SessionRecord.ps1" -Harness 'copilot' -WorkstreamDir $dir
+
+            (Get-Content "$dir\from-helper.json" -Raw | ConvertFrom-Json).harness | Should -Be 'copilot'
         }
     }
 }

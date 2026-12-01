@@ -213,10 +213,13 @@ stop being offered once their jsonl disappears.
 On startup, entries whose plan file no longer exists are dropped (`loadLauncherDb`). The `end-plan` skill
 relies on this: deleting the plan file is how a finished plan leaves the launcher.
 
-## CL_PLAN_FILE
+## The session's plan
 
-Every launch, fresh and resume, wraps `cl` with `Set-EnvTemp @{ CL_PLAN_FILE = <planFile> }` (`launchCl`).
-Consumers:
+Every launch, fresh and resume, passes the plan to `cl` as `-PlanFile` (`launchCl`). `Invoke-AgentSession.ps1`
+writes it, with the harness, into the session's record (`prefs/lib/agents/sessionRecord`), keyed by the
+`--session-id`/`--resume` id on the command line, so a later resume without pl still finds the plan.
+
+Consumers read it from the record (`Get-SessionPlanFile`, or `sessionRecord.plan_file` in Python):
 
 - the statusline — shows the active plan;
 - skills' "the active plan" default.

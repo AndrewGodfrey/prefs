@@ -174,6 +174,41 @@ class TestWorkstreamIdDisplay:
         assert sessionRecord.workstream_id(_SID, tmp_path) == "cached"
 
 
+class TestPlanFile:
+    def test_returns_the_plan_recorded_for_the_session(self, tmp_path):
+        sessionRecord.update(_SID, {"planFile": "C:/plans/myplan.md"}, tmp_path)
+        assert sessionRecord.plan_file(_SID, tmp_path) == "C:/plans/myplan.md"
+
+    def test_empty_when_the_record_has_no_plan(self, tmp_path):
+        sessionRecord.update(_SID, {"workstreamId": "myproj-123"}, tmp_path)
+        assert sessionRecord.plan_file(_SID, tmp_path) == ""
+
+    def test_empty_when_the_session_has_no_record(self, tmp_path):
+        assert sessionRecord.plan_file(_SID, tmp_path) == ""
+
+    def test_empty_without_a_valid_session_id(self, tmp_path):
+        assert sessionRecord.plan_file(None, tmp_path) == ""
+        assert sessionRecord.plan_file("../x", tmp_path) == ""
+
+    @pytest.mark.parametrize("content", ["{not json", "[1, 2]", '{"planFile": 7}'])
+    def test_empty_for_a_malformed_record(self, tmp_path, content):
+        (tmp_path / f"{_SID}.json").write_text(content, encoding="utf-8")
+        assert sessionRecord.plan_file(_SID, tmp_path) == ""
+
+    def test_picks_up_a_changed_plan(self, tmp_path):
+        sessionRecord.update(_SID, {"planFile": "a.md"}, tmp_path)
+        assert sessionRecord.plan_file(_SID, tmp_path) == "a.md"
+        sessionRecord.update(_SID, {"planFile": "bb.md"}, tmp_path)
+        assert sessionRecord.plan_file(_SID, tmp_path) == "bb.md"
+
+    def test_shares_the_cache_with_workstream_id(self, tmp_path, monkeypatch):
+        sessionRecord.update(_SID, {"planFile": "a.md", "workstreamId": "ws"}, tmp_path)
+        assert sessionRecord.workstream_id(_SID, tmp_path) == "ws"
+        monkeypatch.setattr(Path, "read_text", lambda *a, **k: pytest.fail("re-read an unchanged record"))
+
+        assert sessionRecord.plan_file(_SID, tmp_path) == "a.md"
+
+
 def test_default_dir_is_this_repos_auto_sessionWorkstreams():
     prefs_root = Path(sessionRecord.__file__).parents[3]
     assert sessionRecord.default_dir() == prefs_root / "auto" / "sessionWorkstreams"

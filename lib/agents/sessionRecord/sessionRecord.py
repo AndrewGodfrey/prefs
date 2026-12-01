@@ -1,8 +1,8 @@
 """One record per agent session: its workstream id, the plan it works on, and the harness running it.
 
 Each record is `<sessionId>.json` in `default_dir()`. Python callers import this module; pwsh callers
-run it as a CLI (`set`, `get`, `dir`), except agent-statusline.ps1, which reads the file directly
-(sessionWorkstream.ps1's Read-SessionWorkstreamId).
+run it as a CLI (`set`, `get`, `dir`), except the reads agent-statusline.ps1 needs, which read the file
+directly (sessionWorkstream.ps1's Read-SessionWorkstreamId and Get-SessionPlanFile).
 
 Two writers updating one session's record at the same moment can lose one update: each reads, merges and
 replaces the whole file.
@@ -24,8 +24,8 @@ _SESSION_ID = re.compile(r"^[A-Za-z0-9_-]+$")
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 _DISPLAY_MAX_LENGTH = 40
 
-# path -> (mtime_ns, size, display id): a statusline can re-render several times a second.
-_display_cache: dict[str, tuple[int, int, str]] = {}
+# path -> (mtime_ns, size, parsed record): a statusline can re-render several times a second.
+_record_cache: dict[str, tuple[int, int, dict]] = {}
 
 
 def default_dir() -> Path:
@@ -75,25 +75,36 @@ def workstream_id(session_id: str | None, record_dir: Path | str | None = None) 
     """The session's workstream id for display: its first line, control characters stripped, truncated
     with "..." past 40 characters (as Read-SessionWorkstreamId shows it). "" when there's none, or
     nothing to look it up by, or the record is unreadable: this runs on every statusline render."""
+    value = _cached_record(session_id, record_dir).get("workstreamId")
+    return _display_form(value) if isinstance(value, str) else ""
+
+
+def plan_file(session_id: str | None, record_dir: Path | str | None = None) -> str:
+    """The plan the session's record names; "" as for `workstream_id`, which it shares a cache with."""
+    value = _cached_record(session_id, record_dir).get("planFile")
+    return value if isinstance(value, str) else ""
+
+
+def _cached_record(session_id: str | None, record_dir: Path | str | None) -> dict:
+    """The session's record, re-read only when its file changed; {} when there's none or it's unreadable."""
     if not session_id or not _SESSION_ID.match(session_id):
-        return ""
+        return {}
     for path, parse in zip(_paths(session_id, record_dir), (_from_json, _from_txt)):
         try:
             st = os.stat(path)
         except OSError:
             continue
         key = str(path)
-        cached = _display_cache.get(key)
+        cached = _record_cache.get(key)
         if cached and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
             return cached[2]
         try:
-            value = parse(path.read_text(encoding="utf-8")).get("workstreamId")
+            record = parse(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            return ""
-        line = _display_form(value) if isinstance(value, str) else ""
-        _display_cache[key] = (st.st_mtime_ns, st.st_size, line)
-        return line
-    return ""
+            return {}
+        _record_cache[key] = (st.st_mtime_ns, st.st_size, record)
+        return record
+    return {}
 
 
 def _paths(session_id: str, record_dir: Path | str | None) -> tuple[Path, Path]:

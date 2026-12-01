@@ -10,6 +10,8 @@ param(
     # frontmatter. Generic names — the translation into a harness's own CLI happens below.
     [string]      $CommitBranch,
     [string[]]    $CommitRepo,
+    # The plan this launch works on (pl passes it); recorded in the session's record, where readers find it.
+    [string]      $PlanFile,
     [Parameter(ValueFromRemainingArguments = $true)] [string[]] $PassThroughArgs
 )
 
@@ -25,6 +27,18 @@ for ($i = 0; $i -lt $PassThroughArgs.Count - 1; $i++) {
 }
 
 . "$PSScriptRoot/agentHarnesses.ps1"
+. "$PSScriptRoot/sessionWorkstream.ps1"
+
+# The session id the launcher put on the harness's command line: pl's `--session-id <id>` on a fresh launch
+# (not copilot's: pl can't choose its id), `--resume <id>`, or copilot's `--resume=<id>`. $null for none.
+function getLaunchSessionId([string[]] $launchArgs) {
+    for ($i = 0; $i -lt $launchArgs.Count; $i++) {
+        $sid = if (($launchArgs[$i] -in @('--session-id', '--resume')) -and (($i + 1) -lt $launchArgs.Count)) { $launchArgs[$i + 1] }
+               elseif ($launchArgs[$i] -match '^--resume=(.+)$') { $Matches[1] }
+        if ($sid) { return (Test-AgentSessionId $sid) ? $sid : $null }
+    }
+    return $null
+}
 
 # Any harness a layer describes, selected or not (e.g. `cl -Pi` where pi isn't selected). copilot keeps
 # its own switch case below; every other harness is handled generically, from its descriptor, in `default`.
@@ -100,6 +114,26 @@ try {
     Sync-RoleAgents @syncArgs
 } catch {
     Write-Warning "Sync-RoleAgents failed: $_"
+}
+
+# Seed the session's record before the hook, so the statusline's first render finds it. planFile only when one was
+# given: a bare resume mustn't clear the plan the record holds. A seeding failure shouldn't block the session.
+$launchSessionId = getLaunchSessionId $PassThroughArgs
+if ($launchSessionId) {
+    try {
+        Set-SessionRecord -SessionId $launchSessionId -Harness $Harness -PlanFile $PlanFile
+    } catch {
+        Write-Warning "Couldn't seed the session record: $_"
+    }
+} elseif ($Harness -eq 'copilot' -and $PlanFile) {
+    # A fresh copilot launch: its session id exists only once it runs, so the session seeds its own record.
+    $quotedPlan     = $PlanFile -replace "'", "''"
+    $contextMessage = (@($contextMessage, (@(
+        '# Session plan'
+        ''
+        "Before anything else, run ``Set-SessionRecord -PlanFile '$quotedPlan' -Harness copilot`` (on PATH) once, to " +
+        'record this session''s plan. It prints nothing on success. If it fails, report that and carry on.'
+    ) -join "`n")) | Where-Object { $_ }) -join "`n`n"
 }
 
 $launchCwd = $PWD.Path

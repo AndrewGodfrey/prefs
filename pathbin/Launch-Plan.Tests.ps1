@@ -686,18 +686,23 @@ Describe "getHeadlessArgs" {
 
 Describe "getClExtraArgs" {
     It "claude prepends -Harness:claude" {
-        $r = getClExtraArgs 'claude' @('a', 'b')
+        $r = getClExtraArgs 'claude' $null @('a', 'b')
         $r | Should -Be @('-Harness:claude', 'a', 'b')
     }
 
     It "copilot prepends -Harness:copilot" {
-        $r = getClExtraArgs 'copilot' @('a', 'b')
+        $r = getClExtraArgs 'copilot' $null @('a', 'b')
         $r | Should -Be @('-Harness:copilot', 'a', 'b')
     }
 
     It "claude with no user args yields just -Harness:claude" {
-        $r = getClExtraArgs 'claude' @()
+        $r = getClExtraArgs 'claude' $null @()
         $r | Should -Be @('-Harness:claude')
+    }
+
+    It "passes the plan as a quoted -PlanFile token, after the harness" {
+        $r = getClExtraArgs 'claude' 'C:/plans/my plan.md' @('a')
+        $r | Should -Be @('-Harness:claude', '-PlanFile:"C:/plans/my plan.md"', 'a')
     }
 }
 

@@ -24,9 +24,30 @@ function Set-SessionWorkstreamId {
     )
     if (-not $SessionId) { throw "No session id: pass -SessionId, or run inside an agent session." }
 
-    $dir = $PSCmdlet.GetUnresolvedProviderPathFromPSPath($WorkstreamDir)
     # `--opt=value`, so that an empty id (which clears it) survives native-argument passing.
-    $out = python "$PSScriptRoot/sessionRecord/sessionRecord.py" set $SessionId "--workstream-id=$WorkstreamId" --dir $dir 2>&1
+    setSessionRecordFields $SessionId $PSCmdlet.GetUnresolvedProviderPathFromPSPath($WorkstreamDir) @("--workstream-id=$WorkstreamId")
+}
+
+# Sets the fields given, leaving the record's others alone. Invoke-AgentSession.ps1 seeds a session's
+# record with it at launch.
+function Set-SessionRecord {
+    [CmdletBinding()]
+    param(
+        [string] $PlanFile,
+        [string] $Harness,
+        [string] $SessionId = (Get-CurrentAgentSessionId),
+        [string] $WorkstreamDir = (Get-SessionWorkstreamDir)
+    )
+    if (-not $SessionId) { throw "No session id: pass -SessionId, or run inside an agent session." }
+
+    $fieldArgs = @()
+    if ($PlanFile) { $fieldArgs += "--plan-file=$PlanFile" }
+    if ($Harness)  { $fieldArgs += "--harness=$Harness" }
+    setSessionRecordFields $SessionId $PSCmdlet.GetUnresolvedProviderPathFromPSPath($WorkstreamDir) $fieldArgs
+}
+
+function setSessionRecordFields([string] $sessionId, [string] $dir, [string[]] $fieldArgs) {
+    $out = python "$PSScriptRoot/sessionRecord/sessionRecord.py" set $sessionId @fieldArgs --dir $dir 2>&1
     if ($LASTEXITCODE -ne 0) { throw "sessionRecord.py set failed: $($out -join "`n")" }
 }
 
@@ -35,15 +56,10 @@ function Set-SessionWorkstreamId {
 # throwing: a statusline shows what it can.
 function Read-SessionWorkstreamId([string] $SessionId, [string] $WorkstreamDir = (Get-SessionWorkstreamDir)) {
     if (-not (Test-AgentSessionId $SessionId)) { return '' }
-    $jsonFile = Join-Path $WorkstreamDir "$SessionId.json"
     # The legacy form, the id alone. sessionRecord.py's _from_txt says when it can go.
     $txtFile  = Join-Path $WorkstreamDir "$SessionId.txt"
-    if (Test-Path -LiteralPath $jsonFile) {
-        try {
-            $record = Get-Content -LiteralPath $jsonFile -Raw -ErrorAction Stop | ConvertFrom-Json -AsHashtable -ErrorAction Stop
-        } catch { return '' }
-        if ($record -isnot [hashtable]) { return '' }
-        $text = $record['workstreamId']
+    if (Test-Path -LiteralPath (Join-Path $WorkstreamDir "$SessionId.json")) {
+        $text = (readSessionRecord $SessionId $WorkstreamDir)?['workstreamId']
         if ($text -isnot [string]) { return '' }
     } elseif (Test-Path -LiteralPath $txtFile) {
         $text = Get-Content -LiteralPath $txtFile -Raw -ErrorAction SilentlyContinue
@@ -56,4 +72,28 @@ function Read-SessionWorkstreamId([string] $SessionId, [string] $WorkstreamDir =
         $line = $line.Substring(0, $script:sessionWorkstreamMaxLength - 3) + '...'
     }
     $line
+}
+
+# The session's active plan: the one its record names (cl records the plan pl launched it with), else nothing.
+# Reads the record directly, for the statusline's sake (see Read-SessionWorkstreamId); sessionRecord.py's
+# plan_file is the Python equivalent.
+function Get-SessionPlanFile {
+    [CmdletBinding()]
+    param(
+        [string] $SessionId = (Get-CurrentAgentSessionId),
+        [string] $WorkstreamDir = (Get-SessionWorkstreamDir)
+    )
+    if (-not (Test-AgentSessionId $SessionId)) { return }
+    $planFile = (readSessionRecord $SessionId $WorkstreamDir)?['planFile']
+    if ($planFile -is [string] -and $planFile) { $planFile }
+}
+
+# The session's .json record as a hashtable; $null when it has none, or it's unreadable or not an object.
+function readSessionRecord([string] $sessionId, [string] $dir) {
+    $jsonFile = Join-Path $dir "$sessionId.json"
+    if (-not (Test-Path -LiteralPath $jsonFile)) { return $null }
+    try {
+        $record = Get-Content -LiteralPath $jsonFile -Raw -ErrorAction Stop | ConvertFrom-Json -AsHashtable -ErrorAction Stop
+    } catch { return $null }
+    if ($record -is [hashtable]) { $record } else { $null }
 }

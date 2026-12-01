@@ -92,12 +92,13 @@ function Get-StatusLineString($j, $now, [switch] $NoCwd, [switch] $NoModel, [swi
         $loc = Format-LocationString $project $cwd
     }
 
-    # Active plan, set by the pl launcher (Launch-Plan.ps1); absent for plain cl sessions.
+    # Active plan, from the session's record (cl records the plan pl launches it with); absent for plain cl sessions.
     # ASCII marker on purpose: symbol glyphs come from fallback fonts with unpredictable cell
     # width (observed: U+270E rendered 2 cells), which can trigger repaint artifacts.
-    $planStr = if ($env:CL_PLAN_FILE) {
-        $stage = Get-PlanStageLabel (Get-PlanState $env:CL_PLAN_FILE).State
-        " ${stage}:$([System.IO.Path]::GetFileNameWithoutExtension($env:CL_PLAN_FILE))"
+    $planFile = Get-SessionPlanFile -SessionId $j.session_id -WorkstreamDir $WorkstreamDir
+    $planStr = if ($planFile) {
+        $stage = Get-PlanStageLabel (Get-PlanState $planFile).State
+        " ${stage}:$([System.IO.Path]::GetFileNameWithoutExtension($planFile))"
     } else { '' }
 
     # Set by cl (Start-CommandLineAgent.ps1) at launch; absent for sessions not launched that way.

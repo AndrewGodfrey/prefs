@@ -1155,13 +1155,10 @@ function launchCl([string] $harness, [string] $cwd, [string] $planFile, [switch]
     # Use -EncodedCommand (Base64) to avoid Windows command-line quoting issues: Start-Process
     # joins -ArgumentList with spaces without re-quoting, so inner quotes are stripped by argv
     # parsing before pwsh reassembles them for -Command. Base64 has no special characters.
-    $clArgs   = getClExtraArgs $harness (@($grantArgs) + @($args))
+    $clArgs   = getClExtraArgs $harness $planFile (@($grantArgs) + @($args))
     $encoded  = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes((buildChildCommand $clArgs -Unattended:$Unattended)))
     $spParams = @{ FilePath = 'pwsh'; ArgumentList = @('-NoLogo', '-EncodedCommand', $encoded); NoNewWindow = $true; PassThru = $true }
     if ($cwd) { $spParams.WorkingDirectory = $cwd }
-    # CL_PLAN_FILE rides the process environment into cl — consumed by the statusline and skills'
-    # active-plan default.
-    $envToken = Set-EnvTemp @{ CL_PLAN_FILE = $planFile }
     try {
         # The child shares this console (-NoNewWindow), so a keyboard Ctrl-C is broadcast to every
         # process attached to it — including this pl process, blocked below in WaitForExit. Without
@@ -1176,7 +1173,6 @@ function launchCl([string] $harness, [string] $cwd, [string] $planFile, [switch]
         return 1
     } finally {
         [LpConsole]::SetConsoleCtrlHandler([IntPtr]::Zero, $false) | Out-Null
-        Restore-Env $envToken
         # The child inherited this same console (-NoNewWindow) and may have left its mode mutated —
         # e.g. a Python child's msvcrt-based input handling changes console mode flags that aren't
         # restored on exit. Reset again here so pl's own ReadKey-based loop resumes against a known
@@ -1587,8 +1583,10 @@ function resolveHarnessSessions($entries, $records, $liveSessionIds, $orphans, $
 
 # The leading comma on each return prevents PowerShell from unrolling a single-element array to a
 # bare scalar, which would later splat as individual characters.
-function getClExtraArgs([string] $harness, $userArgs) {
-    return ,(@("-Harness:$harness") + @($userArgs)) 
+# cl records the plan in the session's record (Invoke-AgentSession.ps1), which is where every reader finds it.
+function getClExtraArgs([string] $harness, [string] $planFile, $userArgs) {
+    $planArgs = if ($planFile) { @("-PlanFile:$(quoteClValue $planFile)") } else { @() }
+    return ,(@("-Harness:$harness") + $planArgs + @($userArgs))
 }
 
 function getResumeArgs([string] $harness, [string] $sid) {

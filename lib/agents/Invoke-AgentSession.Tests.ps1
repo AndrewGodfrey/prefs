@@ -12,10 +12,13 @@ BeforeAll {
     # prefs's real built-ins plus, optionally, a higher layer's own harnesses: the per-machine de
     # layer is left out. For `Mock Get-AgentHarnessContributions`.
     . "$PSScriptRoot/agentHarnesses.ps1"
+    . "$PSScriptRoot/sessionWorkstream.ps1"
     function harnessLayers([hashtable] $harnesses = @{}) {
         @((& "$PSScriptRoot/harnesses_prefs.ps1"), @{ harnesses = $harnesses })
     }
     Mock Get-AgentHarnessContributions { harnessLayers }
+    # Seeding would otherwise write real records into prefs's auto dir; sessionWorkstream.Tests.ps1 covers the write.
+    Mock Set-SessionRecord { }
 }
 
 Describe "Invoke-AgentSession" {
@@ -99,6 +102,120 @@ Describe "Invoke-AgentSession" {
             & $script -Harness 'claude' -LaunchHook $hook -Context $ctx '--resume' 'abc123'
             $captured.allArgs | Should -Contain '--resume'
             $captured.allArgs | Should -Contain 'abc123'
+        }
+    }
+
+    Context "seeding the session record" {
+        BeforeAll {
+            $roleDir  = (New-Item "TestDrive:/role-seed" -ItemType Directory).FullName
+            $sid      = '0123abcd-4567-89ef-0123-456789abcdef'
+            $plan     = 'C:/plans/myplan.md'
+        }
+        BeforeEach {
+            $ctx      = New-MockCtx -RoleDir $roleDir
+            $captured = @{ seeded = $false }
+            Mock Set-SessionRecord { $captured.seeded = $true }
+            $hook = { param($resumeSid, $allArgs)
+                      $captured.seededBeforeHook = $captured.seeded
+                      $captured.resumeSid = $resumeSid
+                      $captured.allArgs = $allArgs
+                      if ($env:COPILOT_CUSTOM_INSTRUCTIONS_DIRS) {
+                          $captured.instructions = Get-Content (Join-Path $env:COPILOT_CUSTOM_INSTRUCTIONS_DIRS 'session-context.instructions.md') -Raw
+                      } }
+        }
+
+        It "seeds plan and harness from <form>, before the launch hook runs" -ForEach @(
+            @{ form = '--session-id <id>'; launchArgs = @('--session-id', '0123abcd-4567-89ef-0123-456789abcdef') }
+            @{ form = '--resume <id>';     launchArgs = @('--resume', '0123abcd-4567-89ef-0123-456789abcdef') }
+            @{ form = '--resume=<id>';     launchArgs = @('--resume=0123abcd-4567-89ef-0123-456789abcdef') }
+        ) {
+            & $script -Harness 'claude' -LaunchHook $hook -Context $ctx -PlanFile $plan 'someArg' @launchArgs
+
+            Should -Invoke Set-SessionRecord -Times 1 -Exactly -ParameterFilter {
+                $SessionId -eq $sid -and $PlanFile -eq 'C:/plans/myplan.md' -and $Harness -eq 'claude'
+            }
+            $captured.seededBeforeHook | Should -BeTrue
+        }
+
+        It "doesn't pass -PlanFile on to the harness" {
+            & $script -Harness 'claude' -LaunchHook $hook -Context $ctx -PlanFile $plan '--session-id' $sid
+
+            $captured.allArgs | Should -Not -Contain $plan
+        }
+
+        It "seeds only the harness when no plan is given, so a bare resume keeps the record's plan" {
+            & $script -Harness 'claude' -LaunchHook $hook -Context $ctx '--resume' $sid
+
+            Should -Invoke Set-SessionRecord -Times 1 -Exactly -ParameterFilter {
+                $SessionId -eq $sid -and -not $PlanFile -and $Harness -eq 'claude'
+            }
+        }
+
+        It "ignores a CL_PLAN_FILE left in the environment" {
+            $saved = Save-Env @('CL_PLAN_FILE')
+            try {
+                $env:CL_PLAN_FILE = 'C:/plans/stale.md'
+                & $script -Harness 'claude' -LaunchHook $hook -Context $ctx '--resume' $sid
+            } finally { Restore-Env $saved }
+
+            Should -Invoke Set-SessionRecord -Times 1 -Exactly -ParameterFilter { -not $PlanFile }
+        }
+
+        It "seeds nothing with no session id in the arguments" {
+            & $script -Harness 'claude' -LaunchHook $hook -Context $ctx -PlanFile $plan 'someArg'
+
+            Should -Invoke Set-SessionRecord -Times 0 -Exactly
+        }
+
+        It "seeds nothing for a session id that isn't one" {
+            & $script -Harness 'claude' -LaunchHook $hook -Context $ctx -PlanFile $plan '--resume' '..\evil'
+
+            Should -Invoke Set-SessionRecord -Times 0 -Exactly
+        }
+
+        It "leaves the hook's resumeSid as before: only the '--resume <id>' form sets it" {
+            & $script -Harness 'claude' -LaunchHook $hook -Context $ctx "--resume=$sid"
+
+            $captured.resumeSid | Should -BeNull
+        }
+
+        It "warns and launches anyway when seeding fails" {
+            Mock Set-SessionRecord { throw 'python not found' }
+            Mock Write-Warning { }
+
+            & $script -Harness 'claude' -LaunchHook $hook -Context $ctx -PlanFile $plan '--session-id' $sid
+
+            Should -Invoke Write-Warning -Times 1 -Exactly -ParameterFilter { $Message -like '*python not found*' }
+            $captured.allArgs | Should -Contain $sid
+        }
+
+        It "tells a fresh copilot session (which has no session id yet) to record its plan" {
+            & $script -Harness 'copilot' -LaunchHook $hook -Context $ctx -PlanFile "C:/plans/it's.md"
+
+            Should -Invoke Set-SessionRecord -Times 0 -Exactly
+            $captured.instructions | Should -BeLike "*Set-SessionRecord -PlanFile 'C:/plans/it''s.md' -Harness copilot*"
+        }
+
+        It "keeps copilot's context message alongside that instruction" {
+            $ctx = New-MockCtx -RoleDir $roleDir -ContextMessage 'work on C:/repos/myrepo'
+
+            & $script -Harness 'copilot' -LaunchHook $hook -Context $ctx -PlanFile $plan
+
+            $captured.instructions | Should -BeLike '*work on C:/repos/myrepo*'
+            $captured.instructions | Should -BeLike '*Set-SessionRecord*'
+        }
+
+        It "seeds a resumed copilot session itself, with no instruction" {
+            & $script -Harness 'copilot' -LaunchHook $hook -Context $ctx -PlanFile $plan "--resume=$sid"
+
+            Should -Invoke Set-SessionRecord -Times 1 -Exactly -ParameterFilter { $SessionId -eq $sid -and $Harness -eq 'copilot' }
+            $captured.instructions | Should -BeNullOrEmpty
+        }
+
+        It "gives a fresh copilot session no instruction when there's no plan" {
+            & $script -Harness 'copilot' -LaunchHook $hook -Context $ctx
+
+            $captured.instructions | Should -BeNullOrEmpty
         }
     }
 

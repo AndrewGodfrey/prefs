@@ -97,10 +97,10 @@ ecosystem and a collision causes confusion even if the files are in different di
 
 ### Active plan
 
-`pl` (Launch-Plan) sets `$env:CL_PLAN_FILE` for the sessions it launches or resumes. When
-a skill or instruction refers to "the active plan", that variable is the default answer; an
-explicit statement from me overrides it. Execution tools that run as a different user (e.g. a
-sandbox over SSH) don't inherit it — pass the plan path explicitly when scripting through one.
+`pl` (Launch-Plan) records the plan in the session's record for the sessions it launches or resumes. When a skill
+or instruction refers to "the active plan", `Get-SessionPlanFile` (on PATH) gives the default answer; an explicit
+statement from me overrides it. Execution tools that run as a different user (e.g. a sandbox over SSH) may not see
+the session's id — pass the plan path explicitly when scripting through one.
 
 ### Workstream IDs
 
