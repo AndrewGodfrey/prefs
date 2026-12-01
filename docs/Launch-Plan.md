@@ -222,7 +222,8 @@ Every launch, fresh and resume, passes the plan to `cl` as `-PlanFile` (`launchC
 writes it, with the harness, into the session's record (`prefs/lib/agents/sessionRecord`), keyed by the
 `--session-id`/`--resume` id on the command line, so a later resume without pl still finds the plan. A session
 launched without one gets its plan when its agent recognizes it (`Set-SessionFocus`, from the
-`update-session-focus` skill).
+`update-session-focus` skill). A session started to continue another copies that one's plan and workstream id
+(`Set-SessionFocus -ContinuedFrom`), and its record's `continuedFrom` names the predecessor.
 
 Consumers read it from the record (`Get-SessionPlanFile`, or `sessionRecord.plan_file` in Python):
 

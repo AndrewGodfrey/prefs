@@ -1,12 +1,13 @@
 ---
 name: update-session-focus
-description: Record the current session's plan and workstream ID when either becomes known or changes, on resume or handoff, or when the user asks.
+description: Record the current session's plan and workstream ID when either becomes known or changes, on resume or handoff, when the session continues an earlier one, or when the user asks.
 ---
 
 # Update session focus
 
 `Set-SessionFocus` (on PATH) records what the session is about in its record: `-PlanFile <path>`,
-`-WorkstreamId '<id>'`, or both. It finds the session from the harness's environment, and prints nothing on success.
+`-WorkstreamId '<id>'`, or both. It finds the session from the harness's environment, and prints nothing on success (except
+`-ContinuedFrom`'s note, below).
 Several sessions can share one workstream.
 
 ## When, and with what
@@ -17,6 +18,10 @@ Several sessions can share one workstream.
 - **A ticket is named as the work:** its ID, verbatim, is the workstream ID, even if the work turns out to overlap
   other tickets. The user renames the workstream if needed.
 - **A branch is named as the work:** the branch name's last `/`-separated segment is the workstream ID.
+- **The first ask continues an earlier session** (e.g. "session 8588fa14 hit its context limit; continue its
+  work"): `-ContinuedFrom '<the id or prefix given>'`. It copies that session's plan and workstream ID, and records
+  the link. If it reports that only the link was recorded, record the plan you find while reading that session with
+  `-PlanFile`.
 
 Otherwise, never create a workstream ID or infer one from the conversation; with none known, change nothing.
 

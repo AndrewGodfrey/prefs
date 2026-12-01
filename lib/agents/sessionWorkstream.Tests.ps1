@@ -70,6 +70,25 @@ Describe "sessionWorkstream" {
             { Set-SessionFocus -WorkstreamId 'x' -SessionId '..\evil' -WorkstreamDir "TestDrive:\set-evil" } | Should -Throw '*Invalid session id*'
             Test-Path "TestDrive:\evil.json" | Should -BeFalse
         }
+        It "-ContinuedFrom copies the predecessor's workstream id, records the link, and prints nothing" {
+            $dir = "TestDrive:\focus-continue"
+            $pred = '8588fa14-b2b7-462c-a6dc-fa6374f2a48a'
+            Set-SessionFocus -WorkstreamId 'ws' -SessionId $pred -WorkstreamDir $dir
+
+            $out = Set-SessionFocus -ContinuedFrom '8588' -SessionId $script:sid -WorkstreamDir $dir
+
+            $out | Should -BeNullOrEmpty
+            $record = Get-Content "$dir\$($script:sid).json" -Raw | ConvertFrom-Json
+            $record.workstreamId  | Should -Be 'ws'
+            $record.continuedFrom | Should -Be $pred
+        }
+
+        It "-ContinuedFrom passes on the CLI's note when nothing was copied" {
+            $dir = "TestDrive:\focus-continue-note"
+            $out = Set-SessionFocus -ContinuedFrom '8588fa14-b2b7-462c-a6dc-fa6374f2a48a' -SessionId $script:sid -WorkstreamDir $dir
+
+            "$out" | Should -BeLike '*8588fa14-b2b7-462c-a6dc-fa6374f2a48a*only the link*'
+        }
     }
 
     Context "Read-SessionWorkstreamId" {
@@ -246,6 +265,14 @@ Describe "sessionWorkstream" {
             & "$PSScriptRoot/../../pathbin/Set-SessionFocus.ps1" -WorkstreamId 'myproj-3' -WorkstreamDir $dir
 
             Read-SessionWorkstreamId 'from-helper' $dir | Should -Be 'myproj-3'
+        }
+
+        It "passes -ContinuedFrom on" {
+            $dir = (New-Item -ItemType Directory "TestDrive:\wrapper-continue").FullName
+            $pred = '8588fa14-b2b7-462c-a6dc-fa6374f2a48a'
+            & "$PSScriptRoot/../../pathbin/Set-SessionFocus.ps1" -ContinuedFrom $pred -SessionId $script:sid -WorkstreamDir $dir
+
+            (Get-Content "$dir\$($script:sid).json" -Raw | ConvertFrom-Json).continuedFrom | Should -Be $pred
         }
         It "Set-SessionRecord and Get-SessionPlanFile round-trip a plan" {
             $dir = (New-Item -ItemType Directory "TestDrive:\wrapper-record").FullName

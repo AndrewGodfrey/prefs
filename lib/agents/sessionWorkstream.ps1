@@ -15,13 +15,16 @@ function Test-AgentSessionId([string] $SessionId) {
     $SessionId -match '^[A-Za-z0-9_-]+$'
 }
 
-# Records what the session is about: the plan it works on, its workstream id, or both ('' clears one).
-# Changing or clearing a value the record already holds needs -Replace (sessionRecord.py's `focus`).
+# Records what the session is about: the plan it works on, its workstream id, the session it continues (an id
+# or a unique prefix, whose plan and workstream id it copies), or any of them ('' clears one). Changing or
+# clearing a value the record already holds needs -Replace (sessionRecord.py's `focus`). Outputs the CLI's
+# note when a continued session had nothing to copy.
 function Set-SessionFocus {
     [CmdletBinding()]
     param(
         [string] $PlanFile,
         [AllowEmptyString()] [string] $WorkstreamId,
+        [AllowEmptyString()] [string] $ContinuedFrom,
         [switch] $Replace,
         [string] $SessionId = (Get-CurrentAgentSessionId),
         [string] $WorkstreamDir = (Get-SessionWorkstreamDir)
@@ -35,6 +38,7 @@ function Set-SessionFocus {
         $fieldArgs += "--plan-file=$PlanFile"
     }
     if ($PSBoundParameters.ContainsKey('WorkstreamId')) { $fieldArgs += "--workstream-id=$WorkstreamId" }
+    if ($PSBoundParameters.ContainsKey('ContinuedFrom')) { $fieldArgs += "--continued-from=$ContinuedFrom" }
     if ($Replace) { $fieldArgs += '--replace' }
     invokeSessionRecordCli 'focus' $SessionId $PSCmdlet.GetUnresolvedProviderPathFromPSPath($WorkstreamDir) $fieldArgs
 }
@@ -57,9 +61,11 @@ function Set-SessionRecord {
     invokeSessionRecordCli 'set' $SessionId $PSCmdlet.GetUnresolvedProviderPathFromPSPath($WorkstreamDir) $fieldArgs
 }
 
+# Outputs what the CLI prints on success: nothing, or a note for the user.
 function invokeSessionRecordCli([string] $verb, [string] $sessionId, [string] $dir, [string[]] $fieldArgs) {
     $out = python "$PSScriptRoot/sessionRecord/sessionRecord.py" $verb $sessionId @fieldArgs --dir $dir 2>&1
     if ($LASTEXITCODE -ne 0) { throw "sessionRecord.py $verb failed: $($out -join "`n")" }
+    $out
 }
 
 # Reads the record directly. A sessionRecord.py call would add ~50 ms to each statusline refresh, which

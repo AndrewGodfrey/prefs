@@ -1,4 +1,5 @@
-"""One record per agent session: its workstream id, the plan it works on, and the harness running it.
+"""One record per agent session: its workstream id, the plan it works on, the harness running it, and the session
+it continues.
 
 Each record is `<sessionId>.json` in `default_dir()`. Python callers import this module; pwsh callers
 run it as a CLI (`set`, `focus`, `get`, `dir`), except the reads agent-statusline.ps1 needs, which read the file
@@ -15,7 +16,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-FIELDS = ("workstreamId", "planFile", "harness")
+FIELDS = ("workstreamId", "planFile", "harness", "continuedFrom")
 
 # sessionWorkstream.ps1's Get-SessionWorkstreamDir names the same dir; sessionWorkstream.Tests.ps1 checks they agree.
 _DEFAULT_DIR = Path(os.path.abspath(__file__)).parents[3] / "auto" / "sessionWorkstreams"
@@ -72,17 +73,35 @@ def update(session_id: str, changes: dict[str, str], record_dir: Path | str | No
 
 
 def focus(session_id: str, *, plan_file: str | None = None, workstream_id: str | None = None,
-          replace: bool = False, record_dir: Path | str | None = None) -> None:
+          continued_from: str | None = None, replace: bool = False, record_dir: Path | str | None = None) -> str:
     """Records what the session is about, once an agent recognizes it: the plan it works on, its workstream id,
-    or both ("" clears). Refuses, writing nothing, to change or clear a field that holds another value unless
-    `replace`; setting the value already held is a no-op. A plan must exist, and is stored as its real path."""
+    the session it continues, or any of them ("" clears). Refuses, writing nothing, to change or clear a field
+    that holds another value unless `replace`; setting the value already held is a no-op. A plan must exist, and
+    is stored as its real path.
+
+    `continued_from` is a session id or a unique prefix of one with a record. The predecessor's plan and
+    workstream id fill in whichever of the two isn't passed. Returns a note for the caller to show when the
+    predecessor had neither on record, else ""."""
     held = read(session_id, record_dir)
-    changes: dict[str, str] = {}
     if plan_file:
         if not os.path.isfile(plan_file):
             raise ValueError(f"No such plan file: '{plan_file}'")
         plan_file = os.path.realpath(plan_file).replace("\\", "/")
-    for field, value, same in (("planFile", plan_file, _same_path), ("workstreamId", workstream_id, str.__eq__)):
+    note = ""
+    if continued_from:
+        continued_from, predecessor = _resolve_predecessor(session_id, continued_from, record_dir)
+        # The predecessor's plan is a record's value already, so it isn't checked for existence: a plan
+        # since moved to done/ is still what this session continues.
+        if plan_file is None:
+            plan_file = predecessor.get("planFile")
+        if workstream_id is None:
+            workstream_id = predecessor.get("workstreamId")
+        if not predecessor.get("planFile") and not predecessor.get("workstreamId"):
+            note = (f"Session {continued_from} has no plan or workstream id on record: only the link was "
+                    "recorded.")
+    changes: dict[str, str] = {}
+    for field, value, same in (("planFile", plan_file, _same_path), ("workstreamId", workstream_id, str.__eq__),
+                               ("continuedFrom", continued_from, str.__eq__)):
         current = held.get(field)
         if value is None or (current and value and same(current, value)) or (not current and not value):
             continue
@@ -92,6 +111,31 @@ def focus(session_id: str, *, plan_file: str | None = None, workstream_id: str |
         changes[field] = value
     if changes:
         update(session_id, changes, record_dir)
+    return note
+
+
+_UUID = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+
+
+def _resolve_predecessor(session_id: str, ref: str, record_dir: Path | str | None) -> tuple[str, dict]:
+    """The full id and record of the session `ref` names: an exact id, else the one other session whose
+    id it prefixes. A full UUID that matches no record is a session with none: ({id}, {})."""
+    if not _SESSION_ID.match(ref):
+        raise ValueError(f"Invalid session id: '{ref}'")
+    if ref == session_id:
+        raise ValueError(f"Session {session_id} can't continue itself.")
+    d = Path(record_dir) if record_dir is not None else default_dir()
+    ids = {p.stem for pattern in (f"{ref}*.json", f"{ref}*.txt") for p in d.glob(pattern)}
+    candidates = sorted(i for i in ids if _SESSION_ID.match(i) and i != session_id)
+    if ref in candidates:
+        candidates = [ref]
+    if len(candidates) > 1:
+        raise ValueError(f"Ambiguous session id '{ref}': matches {', '.join(candidates)}")
+    if candidates:
+        return candidates[0], read(candidates[0], record_dir)
+    if _UUID.match(ref):
+        return ref, {}
+    raise ValueError(f"No session record matches '{ref}'. If that session has no record, pass its full id.")
 
 
 def _same_path(a: str, b: str) -> bool:
@@ -177,6 +221,7 @@ def main(argv: list[str] | None = None) -> int:
         verb.add_argument("--workstream-id", dest="workstreamId")
         verb.add_argument("--plan-file", dest="planFile")
     set_verb.add_argument("--harness")
+    focus_verb.add_argument("--continued-from", dest="continuedFrom")
     focus_verb.add_argument("--replace", action="store_true")
     args = parser.parse_args(argv)
 
@@ -186,10 +231,12 @@ def main(argv: list[str] | None = None) -> int:
         elif args.verb == "get":
             print(json.dumps(read(args.session_id, args.record_dir)))
         elif args.verb == "focus":
-            focus(args.session_id, plan_file=args.planFile, workstream_id=args.workstreamId, replace=args.replace,
-                  record_dir=args.record_dir)
+            note = focus(args.session_id, plan_file=args.planFile, workstream_id=args.workstreamId,
+                         continued_from=args.continuedFrom, replace=args.replace, record_dir=args.record_dir)
+            if note:
+                print(note)
         else:
-            changes = {f: getattr(args, f) for f in FIELDS if getattr(args, f) is not None}
+            changes = {f: getattr(args, f, None) for f in FIELDS if getattr(args, f, None) is not None}
             update(args.session_id, changes, args.record_dir)
     except ValueError as e:
         print(e, file=sys.stderr)

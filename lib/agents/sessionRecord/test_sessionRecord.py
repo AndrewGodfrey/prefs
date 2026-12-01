@@ -296,6 +296,148 @@ class TestFocus:
         assert sessionRecord.read(_SID, tmp_path) == {"planFile": b.resolve().as_posix()}
 
 
+_PRED = "8588fa14-b2b7-462c-a6dc-fa6374f2a48a"
+
+
+class TestFocusContinuedFrom:
+    def test_copies_the_predecessors_plan_and_workstream_id_and_records_the_link(self, tmp_path):
+        sessionRecord.update(_PRED, {"planFile": "C:/plans/p.md", "workstreamId": "ws", "harness": "pi"}, tmp_path)
+        sessionRecord.update(_SID, {"harness": "claude"}, tmp_path)
+
+        note = sessionRecord.focus(_SID, continued_from=_PRED, record_dir=tmp_path)
+
+        assert note == ""
+        assert sessionRecord.read(_SID, tmp_path) == {"harness": "claude", "planFile": "C:/plans/p.md",
+                                                      "workstreamId": "ws", "continuedFrom": _PRED}
+        assert sessionRecord.read(_PRED, tmp_path)["harness"] == "pi"
+
+    def test_resolves_a_unique_prefix(self, tmp_path):
+        sessionRecord.update(_PRED, {"workstreamId": "ws"}, tmp_path)
+        sessionRecord.update("0000aaaa-other", {"workstreamId": "x"}, tmp_path)
+
+        sessionRecord.focus(_SID, continued_from="8588", record_dir=tmp_path)
+
+        assert sessionRecord.read(_SID, tmp_path) == {"workstreamId": "ws", "continuedFrom": _PRED}
+
+    def test_resolves_a_legacy_txt_record(self, tmp_path):
+        (tmp_path / f"{_PRED}.txt").write_text("ws-old", encoding="utf-8")
+
+        sessionRecord.focus(_SID, continued_from="8588fa14", record_dir=tmp_path)
+
+        assert sessionRecord.read(_SID, tmp_path) == {"workstreamId": "ws-old", "continuedFrom": _PRED}
+
+    def test_an_ambiguous_prefix_raises_naming_the_candidates(self, tmp_path):
+        sessionRecord.update("8588aaaa", {"workstreamId": "a"}, tmp_path)
+        sessionRecord.update("8588bbbb", {"workstreamId": "b"}, tmp_path)
+
+        with pytest.raises(ValueError, match="8588aaaa.*8588bbbb"):
+            sessionRecord.focus(_SID, continued_from="8588", record_dir=tmp_path)
+        assert sessionRecord.read(_SID, tmp_path) == {}
+
+    def test_an_exact_id_wins_over_longer_ids_it_prefixes(self, tmp_path):
+        sessionRecord.update("8588", {"workstreamId": "exact"}, tmp_path)
+        sessionRecord.update("8588bbbb", {"workstreamId": "longer"}, tmp_path)
+
+        sessionRecord.focus(_SID, continued_from="8588", record_dir=tmp_path)
+
+        assert sessionRecord.read(_SID, tmp_path)["workstreamId"] == "exact"
+
+    def test_the_session_itself_is_no_candidate(self, tmp_path):
+        current = "8588ffff-0000-0000-0000-000000000000"
+        sessionRecord.update(current, {"harness": "pi"}, tmp_path)
+        sessionRecord.update(_PRED, {"workstreamId": "ws"}, tmp_path)
+
+        sessionRecord.focus(current, continued_from="8588", record_dir=tmp_path)
+
+        assert sessionRecord.read(current, tmp_path)["continuedFrom"] == _PRED
+
+    def test_a_session_naming_itself_raises(self, tmp_path):
+        with pytest.raises(ValueError, match="itself"):
+            sessionRecord.focus(_SID, continued_from=_SID, record_dir=tmp_path)
+
+    def test_a_full_uuid_with_no_record_records_just_the_link_and_says_so(self, tmp_path):
+        note = sessionRecord.focus(_SID, continued_from=_PRED, record_dir=tmp_path)
+
+        assert sessionRecord.read(_SID, tmp_path) == {"continuedFrom": _PRED}
+        assert _PRED in note and "only the link" in note
+
+    def test_a_predecessor_with_no_plan_or_id_on_record_gets_the_note_too(self, tmp_path):
+        sessionRecord.update(_PRED, {"harness": "pi"}, tmp_path)
+
+        note = sessionRecord.focus(_SID, continued_from=_PRED, record_dir=tmp_path)
+
+        assert sessionRecord.read(_SID, tmp_path) == {"continuedFrom": _PRED}
+        assert "only the link" in note
+
+    def test_an_unmatched_prefix_raises_asking_for_the_full_id(self, tmp_path):
+        with pytest.raises(ValueError, match="8588fa14.*full"):
+            sessionRecord.focus(_SID, continued_from="8588fa14", record_dir=tmp_path)
+        assert sessionRecord.read(_SID, tmp_path) == {}
+
+    def test_rejects_a_reference_that_could_escape_the_dir(self, tmp_path):
+        with pytest.raises(ValueError, match="Invalid session id"):
+            sessionRecord.focus(_SID, continued_from="../x", record_dir=tmp_path)
+
+    def test_an_explicit_plan_wins_over_the_predecessors(self, tmp_path):
+        plan = tmp_path / "mine.md"
+        plan.write_text("# p", encoding="utf-8")
+        sessionRecord.update(_PRED, {"planFile": "C:/plans/theirs.md", "workstreamId": "ws"}, tmp_path)
+
+        sessionRecord.focus(_SID, plan_file=str(plan), continued_from=_PRED, record_dir=tmp_path)
+
+        assert sessionRecord.read(_SID, tmp_path) == {"planFile": plan.resolve().as_posix(), "workstreamId": "ws",
+                                                      "continuedFrom": _PRED}
+
+    def test_an_explicit_workstream_id_wins_over_the_predecessors(self, tmp_path):
+        sessionRecord.update(_PRED, {"planFile": "C:/plans/theirs.md", "workstreamId": "theirs"}, tmp_path)
+
+        sessionRecord.focus(_SID, workstream_id="mine", continued_from=_PRED, record_dir=tmp_path)
+
+        assert sessionRecord.read(_SID, tmp_path) == {"planFile": "C:/plans/theirs.md", "workstreamId": "mine",
+                                                      "continuedFrom": _PRED}
+
+    def test_a_copied_plan_that_no_longer_exists_is_copied_anyway(self, tmp_path):
+        gone = (tmp_path / "gone.md").as_posix()
+        sessionRecord.update(_PRED, {"planFile": gone}, tmp_path)
+
+        sessionRecord.focus(_SID, continued_from=_PRED, record_dir=tmp_path)
+
+        assert sessionRecord.read(_SID, tmp_path)["planFile"] == gone
+
+    def test_a_conflicting_held_plan_refuses_and_writes_nothing(self, tmp_path):
+        a = tmp_path / "a.md"
+        a.write_text("# a", encoding="utf-8")
+        sessionRecord.focus(_SID, plan_file=str(a), record_dir=tmp_path)
+        sessionRecord.update(_PRED, {"planFile": "C:/plans/other.md", "workstreamId": "ws"}, tmp_path)
+
+        with pytest.raises(ValueError, match="planFile.*--replace"):
+            sessionRecord.focus(_SID, continued_from=_PRED, record_dir=tmp_path)
+
+        assert sessionRecord.read(_SID, tmp_path) == {"planFile": a.resolve().as_posix()}
+
+    def test_the_same_held_plan_is_a_no_op(self, tmp_path):
+        a = tmp_path / "a.md"
+        a.write_text("# a", encoding="utf-8")
+        sessionRecord.focus(_SID, plan_file=str(a), record_dir=tmp_path)
+        sessionRecord.update(_PRED, {"planFile": str(a).upper()}, tmp_path)
+
+        sessionRecord.focus(_SID, continued_from=_PRED, record_dir=tmp_path)
+
+        assert sessionRecord.read(_SID, tmp_path) == {"planFile": a.resolve().as_posix(), "continuedFrom": _PRED}
+
+    def test_changing_the_link_needs_replace_and_empty_clears_it(self, tmp_path):
+        other = "0000aaaa-0000-0000-0000-000000000000"
+        sessionRecord.focus(_SID, continued_from=_PRED, record_dir=tmp_path)
+
+        with pytest.raises(ValueError, match="continuedFrom"):
+            sessionRecord.focus(_SID, continued_from=other, record_dir=tmp_path)
+        sessionRecord.focus(_SID, continued_from=other, replace=True, record_dir=tmp_path)
+        assert sessionRecord.read(_SID, tmp_path) == {"continuedFrom": other}
+
+        sessionRecord.focus(_SID, continued_from="", replace=True, record_dir=tmp_path)
+        assert sessionRecord.read(_SID, tmp_path) == {}
+
+
 def test_default_dir_is_this_repos_auto_sessionWorkstreams():
     prefs_root = Path(sessionRecord.__file__).parents[3]
     assert sessionRecord.default_dir() == prefs_root / "auto" / "sessionWorkstreams"
@@ -354,3 +496,15 @@ class TestCli:
         assert "--replace" in capsys.readouterr().err
         assert sessionRecord.main(["focus", _SID, "--workstream-id=second", "--replace", "--dir", str(tmp_path)]) == 0
         assert sessionRecord.read(_SID, tmp_path) == {"workstreamId": "second"}
+    def test_focus_continued_from_copies_and_is_silent(self, tmp_path, capsys):
+        sessionRecord.update(_PRED, {"workstreamId": "ws"}, tmp_path)
+
+        assert sessionRecord.main(["focus", _SID, "--continued-from=8588", "--dir", str(tmp_path)]) == 0
+
+        assert capsys.readouterr().out == ""
+        assert sessionRecord.read(_SID, tmp_path) == {"workstreamId": "ws", "continuedFrom": _PRED}
+
+    def test_focus_continued_from_prints_the_note_when_nothing_was_copied(self, tmp_path, capsys):
+        assert sessionRecord.main(["focus", _SID, f"--continued-from={_PRED}", "--dir", str(tmp_path)]) == 0
+
+        assert "only the link" in capsys.readouterr().out

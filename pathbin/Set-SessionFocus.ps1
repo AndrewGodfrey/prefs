@@ -1,10 +1,13 @@
-# Records what the current agent session is about: its plan and/or workstream id (lib/agents/sessionWorkstream.ps1).
+# Records what the current agent session is about: its plan, workstream id and the session it continues
+# (lib/agents/sessionWorkstream.ps1).
 # Usage: Set-SessionFocus -PlanFile 'de/plans/myplan.md' [-WorkstreamId 'myproj-123'] [-Replace]
+#        Set-SessionFocus -ContinuedFrom '<session id or unique prefix>'
 #        ('' clears a field; changing or clearing a held value needs -Replace)
 [CmdletBinding()]
 param(
     [string] $PlanFile,
     [AllowEmptyString()] [string] $WorkstreamId,
+    [AllowEmptyString()] [string] $ContinuedFrom,
     [switch] $Replace,
     [string] $SessionId,
     [string] $WorkstreamDir
