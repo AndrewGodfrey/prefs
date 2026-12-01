@@ -62,7 +62,7 @@ Describe 'Get-WorkstreamSessionName' {
     }
 }
 
-Describe 'update-workstream-id skill discovery' {
+Describe 'update-session-focus skill discovery' {
     It 'is given to every role, whatever roles the top layer composes' {
         Import-Module "$home/prat/lib/PratBase/PratBase.psd1" -Force
         $contributions = @(
@@ -71,12 +71,12 @@ Describe 'update-workstream-id skill discovery' {
             @{ roles = @{ anyrole = @{ skills = @('x') } } }
         )
 
-        (Get-AgentRoles -Contributions $contributions).anyrole.skills | Should -Contain 'update-workstream-id'
+        (Get-AgentRoles -Contributions $contributions).anyrole.skills | Should -Contain 'update-session-focus'
     }
 
     It 'ships the formatter its SKILL.md links to' {
         $skill = Get-Content (Join-Path $PSScriptRoot 'SKILL.md') -Raw -ErrorAction Stop
-        $skill | Should -Match '(?m)^name: update-workstream-id\r?$'
+        $skill | Should -Match '(?m)^name: update-session-focus\r?$'
         $links = [regex]::Matches($skill, '\]\(([^:)]+)\)')
 
         $links.Count | Should -BeGreaterThan 0

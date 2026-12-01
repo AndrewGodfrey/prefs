@@ -1,7 +1,7 @@
 """One record per agent session: its workstream id, the plan it works on, and the harness running it.
 
 Each record is `<sessionId>.json` in `default_dir()`. Python callers import this module; pwsh callers
-run it as a CLI (`set`, `get`, `dir`), except the reads agent-statusline.ps1 needs, which read the file
+run it as a CLI (`set`, `focus`, `get`, `dir`), except the reads agent-statusline.ps1 needs, which read the file
 directly (sessionWorkstream.ps1's Read-SessionWorkstreamId and Get-SessionPlanFile).
 
 Two writers updating one session's record at the same moment can lose one update: each reads, merges and
@@ -69,6 +69,33 @@ def update(session_id: str, changes: dict[str, str], record_dir: Path | str | No
     else:
         json_path.unlink(missing_ok=True)
     txt_path.unlink(missing_ok=True)
+
+
+def focus(session_id: str, *, plan_file: str | None = None, workstream_id: str | None = None,
+          replace: bool = False, record_dir: Path | str | None = None) -> None:
+    """Records what the session is about, once an agent recognizes it: the plan it works on, its workstream id,
+    or both ("" clears). Refuses, writing nothing, to change or clear a field that holds another value unless
+    `replace`; setting the value already held is a no-op. A plan must exist, and is stored as its real path."""
+    held = read(session_id, record_dir)
+    changes: dict[str, str] = {}
+    if plan_file:
+        if not os.path.isfile(plan_file):
+            raise ValueError(f"No such plan file: '{plan_file}'")
+        plan_file = os.path.realpath(plan_file).replace("\\", "/")
+    for field, value, same in (("planFile", plan_file, _same_path), ("workstreamId", workstream_id, str.__eq__)):
+        current = held.get(field)
+        if value is None or (current and value and same(current, value)) or (not current and not value):
+            continue
+        if current and not replace:
+            raise ValueError(f"The session's {field} is already '{current}', not '{value}'. Changing it needs "
+                             "--replace (-Replace), which is for when the user says so.")
+        changes[field] = value
+    if changes:
+        update(session_id, changes, record_dir)
+
+
+def _same_path(a: str, b: str) -> bool:
+    return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
 
 
 def workstream_id(session_id: str | None, record_dir: Path | str | None = None) -> str:
@@ -139,14 +166,18 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="sessionRecord", description=__doc__.splitlines()[0])
     verbs = parser.add_subparsers(dest="verb", required=True)
     set_verb = verbs.add_parser("set", help="Set fields of a session's record; an empty value clears one.")
+    focus_verb = verbs.add_parser("focus", help="Record the session's plan and/or workstream id; refuses to change a "
+                                                "held value without --replace.")
     get_verb = verbs.add_parser("get", help="Print a session's record as JSON ({} when none).")
     verbs.add_parser("dir", help="Print the default record dir.")
-    for verb in (set_verb, get_verb):
+    for verb in (set_verb, focus_verb, get_verb):
         verb.add_argument("session_id")
         verb.add_argument("--dir", dest="record_dir")
-    set_verb.add_argument("--workstream-id", dest="workstreamId")
-    set_verb.add_argument("--plan-file", dest="planFile")
+    for verb in (set_verb, focus_verb):
+        verb.add_argument("--workstream-id", dest="workstreamId")
+        verb.add_argument("--plan-file", dest="planFile")
     set_verb.add_argument("--harness")
+    focus_verb.add_argument("--replace", action="store_true")
     args = parser.parse_args(argv)
 
     try:
@@ -154,6 +185,9 @@ def main(argv: list[str] | None = None) -> int:
             print(default_dir())
         elif args.verb == "get":
             print(json.dumps(read(args.session_id, args.record_dir)))
+        elif args.verb == "focus":
+            focus(args.session_id, plan_file=args.planFile, workstream_id=args.workstreamId, replace=args.replace,
+                  record_dir=args.record_dir)
         else:
             changes = {f: getattr(args, f) for f in FIELDS if getattr(args, f) is not None}
             update(args.session_id, changes, args.record_dir)

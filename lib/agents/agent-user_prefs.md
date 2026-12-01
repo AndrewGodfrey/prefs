@@ -102,11 +102,6 @@ or instruction refers to "the active plan", `Get-SessionPlanFile` (on PATH) give
 statement from me overrides it. Execution tools that run as a different user (e.g. a sandbox over SSH) may not see
 the session's id — pass the plan path explicitly when scripting through one.
 
-### Workstream IDs
-
-Invoke `update-workstream-id` when the session's workstream ID becomes known or changes, on resuming
-that work, and before handoff.
-
 ### Saving to memory
 
 Always invoke the `remember` skill when saving anything to memory — corrections, domain knowledge,

@@ -79,7 +79,7 @@ function Get-StatusLineString($j, $now, [switch] $NoCwd, [switch] $NoModel, [swi
     $bar = Get-ContextBar $j
     $rlStr = Get-RateLimitBarString $j.rate_limits $now
 
-    # Set by the agent via Set-SessionWorkstreamId.
+    # Set by the agent via Set-SessionFocus.
     $workstreamId = Read-SessionWorkstreamId $j.session_id $WorkstreamDir
     $workstreamStr = if ($workstreamId) { " $workstreamId" } else { '' }
 

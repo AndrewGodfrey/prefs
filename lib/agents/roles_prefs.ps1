@@ -4,10 +4,10 @@
         writing       = @('kql-techniques', 'drafting-for-others')
         planLifecycle = @('end-plan')
         repoCuration  = @('review-repo-skills')
-        workstreams   = @('update-workstream-id')
+        sessionFocus  = @('update-session-focus')
         monitoring    = @('long-running-monitoring')
     }
-    # Skills the always-loaded agent-user_prefs.md tells every session to use.
-    everyRoleSkillGroups = @('workstreams')
+    # Any session may learn its plan or workstream id, so every role gets the skill that records it.
+    everyRoleSkillGroups = @('sessionFocus')
 }
 # OmitFromCoverageReport: a unit test would just restate it - static skill-group data

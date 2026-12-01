@@ -1,5 +1,5 @@
 # Each agent session's workstream id, for agent-statusline.ps1 to show. A session gets one when its
-# agent runs pathbin/Set-SessionWorkstreamId.ps1: the CLI harnesses give an agent no way to change its
+# agent runs pathbin/Set-SessionFocus.ps1: the CLI harnesses give an agent no way to change its
 # own session name. Several sessions can share one workstream id. The id is a field of the session's
 # record, which sessionRecord/sessionRecord.py owns.
 . "$PSScriptRoot/agentHarnesses.ps1"
@@ -15,17 +15,28 @@ function Test-AgentSessionId([string] $SessionId) {
     $SessionId -match '^[A-Za-z0-9_-]+$'
 }
 
-function Set-SessionWorkstreamId {
+# Records what the session is about: the plan it works on, its workstream id, or both ('' clears one).
+# Changing or clearing a value the record already holds needs -Replace (sessionRecord.py's `focus`).
+function Set-SessionFocus {
     [CmdletBinding()]
     param(
-        [Parameter(Mandatory, Position = 0)] [AllowEmptyString()] [string] $WorkstreamId,
+        [string] $PlanFile,
+        [AllowEmptyString()] [string] $WorkstreamId,
+        [switch] $Replace,
         [string] $SessionId = (Get-CurrentAgentSessionId),
         [string] $WorkstreamDir = (Get-SessionWorkstreamDir)
     )
     if (-not $SessionId) { throw "No session id: pass -SessionId, or run inside an agent session." }
 
-    # `--opt=value`, so that an empty id (which clears it) survives native-argument passing.
-    setSessionRecordFields $SessionId $PSCmdlet.GetUnresolvedProviderPathFromPSPath($WorkstreamDir) @("--workstream-id=$WorkstreamId")
+    # `--opt=value`, so that an empty value (which clears it) survives native-argument passing.
+    $fieldArgs = @()
+    if ($PSBoundParameters.ContainsKey('PlanFile')) {
+        if ($PlanFile) { $PlanFile = $PSCmdlet.GetUnresolvedProviderPathFromPSPath($PlanFile) }
+        $fieldArgs += "--plan-file=$PlanFile"
+    }
+    if ($PSBoundParameters.ContainsKey('WorkstreamId')) { $fieldArgs += "--workstream-id=$WorkstreamId" }
+    if ($Replace) { $fieldArgs += '--replace' }
+    invokeSessionRecordCli 'focus' $SessionId $PSCmdlet.GetUnresolvedProviderPathFromPSPath($WorkstreamDir) $fieldArgs
 }
 
 # Sets the fields given, leaving the record's others alone. Invoke-AgentSession.ps1 seeds a session's
@@ -43,12 +54,12 @@ function Set-SessionRecord {
     $fieldArgs = @()
     if ($PlanFile) { $fieldArgs += "--plan-file=$PlanFile" }
     if ($Harness)  { $fieldArgs += "--harness=$Harness" }
-    setSessionRecordFields $SessionId $PSCmdlet.GetUnresolvedProviderPathFromPSPath($WorkstreamDir) $fieldArgs
+    invokeSessionRecordCli 'set' $SessionId $PSCmdlet.GetUnresolvedProviderPathFromPSPath($WorkstreamDir) $fieldArgs
 }
 
-function setSessionRecordFields([string] $sessionId, [string] $dir, [string[]] $fieldArgs) {
-    $out = python "$PSScriptRoot/sessionRecord/sessionRecord.py" set $sessionId @fieldArgs --dir $dir 2>&1
-    if ($LASTEXITCODE -ne 0) { throw "sessionRecord.py set failed: $($out -join "`n")" }
+function invokeSessionRecordCli([string] $verb, [string] $sessionId, [string] $dir, [string[]] $fieldArgs) {
+    $out = python "$PSScriptRoot/sessionRecord/sessionRecord.py" $verb $sessionId @fieldArgs --dir $dir 2>&1
+    if ($LASTEXITCODE -ne 0) { throw "sessionRecord.py $verb failed: $($out -join "`n")" }
 }
 
 # Reads the record directly. A sessionRecord.py call would add ~50 ms to each statusline refresh, which

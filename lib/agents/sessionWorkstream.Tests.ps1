@@ -5,26 +5,40 @@ BeforeAll {
 }
 
 Describe "sessionWorkstream" {
-    Context "Set-SessionWorkstreamId" {
-        It "writes the id to the session's .json record" {
+    Context "Set-SessionFocus" {
+        It "writes the workstream id to the session's .json record" {
             $dir = "TestDrive:\set-write"
-            Set-SessionWorkstreamId 'myproj-123' -SessionId $script:sid -WorkstreamDir $dir
+            Set-SessionFocus -WorkstreamId 'myproj-123' -SessionId $script:sid -WorkstreamDir $dir
 
             (Get-Content "$dir\$($script:sid).json" -Raw | ConvertFrom-Json).workstreamId | Should -Be 'myproj-123'
         }
 
-        It "overwrites a previous id" {
+        It "records a relative plan as its absolute path" {
+            $dir = "TestDrive:\focus-plan"
+            New-Item -ItemType Directory "TestDrive:\plans" | Out-Null
+            Set-Content "TestDrive:\plans\p.md" '# p'
+            Push-Location "TestDrive:\plans"
+            try {
+                Set-SessionFocus -PlanFile 'p.md' -SessionId $script:sid -WorkstreamDir $dir
+            } finally { Pop-Location }
+
+            $expected = [IO.Path]::GetFullPath((Resolve-Path "TestDrive:\plans\p.md").ProviderPath) -replace '\\', '/'
+            Get-SessionPlanFile -SessionId $script:sid -WorkstreamDir $dir | Should -Be $expected
+        }
+
+        It "refuses to change a held id, and -Replace overrides" {
             $dir = "TestDrive:\set-overwrite"
-            Set-SessionWorkstreamId 'first' -SessionId $script:sid -WorkstreamDir $dir
-            Set-SessionWorkstreamId 'second' -SessionId $script:sid -WorkstreamDir $dir
+            Set-SessionFocus -WorkstreamId 'first' -SessionId $script:sid -WorkstreamDir $dir
+            { Set-SessionFocus -WorkstreamId 'second' -SessionId $script:sid -WorkstreamDir $dir } | Should -Throw '*already*first*-Replace*'
+            Set-SessionFocus -WorkstreamId 'second' -Replace -SessionId $script:sid -WorkstreamDir $dir
 
             Read-SessionWorkstreamId $script:sid $dir | Should -Be 'second'
         }
 
-        It "clears the id when given an empty string" {
+        It "clears the id when given an empty string with -Replace" {
             $dir = "TestDrive:\set-clear"
-            Set-SessionWorkstreamId 'x' -SessionId $script:sid -WorkstreamDir $dir
-            Set-SessionWorkstreamId '' -SessionId $script:sid -WorkstreamDir $dir
+            Set-SessionFocus -WorkstreamId 'x' -SessionId $script:sid -WorkstreamDir $dir
+            Set-SessionFocus -WorkstreamId '' -Replace -SessionId $script:sid -WorkstreamDir $dir
 
             Read-SessionWorkstreamId $script:sid $dir | Should -Be ''
             Test-Path "$dir\$($script:sid).json" | Should -BeFalse
@@ -34,26 +48,26 @@ Describe "sessionWorkstream" {
             $dir = "TestDrive:\set-migrate"
             New-Item -ItemType Directory $dir | Out-Null
             Set-Content "$dir\$($script:sid).txt" 'old' -NoNewline
-            Set-SessionWorkstreamId 'new' -SessionId $script:sid -WorkstreamDir $dir
+            Set-SessionFocus -WorkstreamId 'new' -Replace -SessionId $script:sid -WorkstreamDir $dir
 
             Test-Path "$dir\$($script:sid).txt" | Should -BeFalse
             Read-SessionWorkstreamId $script:sid $dir | Should -Be 'new'
         }
 
         It "throws when no session id is available" {
-            { Set-SessionWorkstreamId 'x' -SessionId '' -WorkstreamDir "TestDrive:\set-nosid" } | Should -Throw '*session id*inside an agent session*'
+            { Set-SessionFocus -WorkstreamId 'x' -SessionId '' -WorkstreamDir "TestDrive:\set-nosid" } | Should -Throw '*session id*inside an agent session*'
         }
 
         It "defaults to the current agent session (Get-CurrentAgentSessionId)" {
             Mock Get-CurrentAgentSessionId { 'from-helper' }
             $dir = "TestDrive:\set-default"
-            Set-SessionWorkstreamId 'myproj-2' -WorkstreamDir $dir
+            Set-SessionFocus -WorkstreamId 'myproj-2' -WorkstreamDir $dir
 
             Read-SessionWorkstreamId 'from-helper' $dir | Should -Be 'myproj-2'
         }
 
         It "rejects a session id that could escape the workstream dir" {
-            { Set-SessionWorkstreamId 'x' -SessionId '..\evil' -WorkstreamDir "TestDrive:\set-evil" } | Should -Throw '*Invalid session id*'
+            { Set-SessionFocus -WorkstreamId 'x' -SessionId '..\evil' -WorkstreamDir "TestDrive:\set-evil" } | Should -Throw '*Invalid session id*'
             Test-Path "TestDrive:\evil.json" | Should -BeFalse
         }
     }
@@ -61,7 +75,7 @@ Describe "sessionWorkstream" {
     Context "Read-SessionWorkstreamId" {
         It "returns the id written for the session" {
             $dir = "TestDrive:\read-basic"
-            Set-SessionWorkstreamId 'myproj-123' -SessionId $script:sid -WorkstreamDir $dir
+            Set-SessionFocus -WorkstreamId 'myproj-123' -SessionId $script:sid -WorkstreamDir $dir
 
             Read-SessionWorkstreamId $script:sid $dir | Should -Be 'myproj-123'
         }
@@ -105,14 +119,14 @@ Describe "sessionWorkstream" {
 
         It "shows only the first line and strips control characters" {
             $dir = "TestDrive:\read-sanitize"
-            Set-SessionWorkstreamId "a`e[31mb`tc`r`nsecond line" -SessionId $script:sid -WorkstreamDir $dir
+            Set-SessionFocus -WorkstreamId "a`e[31mb`tc`r`nsecond line" -SessionId $script:sid -WorkstreamDir $dir
 
             Read-SessionWorkstreamId $script:sid $dir | Should -Be 'a[31mbc'
         }
 
         It "truncates long ids" {
             $dir = "TestDrive:\read-truncate"
-            Set-SessionWorkstreamId ('x' * 60) -SessionId $script:sid -WorkstreamDir $dir
+            Set-SessionFocus -WorkstreamId ('x' * 60) -SessionId $script:sid -WorkstreamDir $dir
 
             $out = Read-SessionWorkstreamId $script:sid $dir
             $out.Length | Should -Be 40
@@ -132,7 +146,7 @@ Describe "sessionWorkstream" {
 
         It "leaves fields it isn't given alone" {
             $dir = "TestDrive:\rec-partial"
-            Set-SessionWorkstreamId 'myproj-1' -SessionId $script:sid -WorkstreamDir $dir
+            Set-SessionFocus -WorkstreamId 'myproj-1' -SessionId $script:sid -WorkstreamDir $dir
             Set-SessionRecord -PlanFile 'C:/plans/a.md' -SessionId $script:sid -WorkstreamDir $dir
             Set-SessionRecord -Harness 'pi' -SessionId $script:sid -WorkstreamDir $dir
 
@@ -221,7 +235,7 @@ Describe "sessionWorkstream" {
     Context "pathbin wrapper" {
         It "sets the id for the given session" {
             $dir = (New-Item -ItemType Directory "TestDrive:\wrapper").FullName
-            & "$PSScriptRoot/../../pathbin/Set-SessionWorkstreamId.ps1" 'myproj-1' -SessionId $script:sid -WorkstreamDir $dir
+            & "$PSScriptRoot/../../pathbin/Set-SessionFocus.ps1" -WorkstreamId 'myproj-1' -SessionId $script:sid -WorkstreamDir $dir
 
             Read-SessionWorkstreamId $script:sid $dir | Should -Be 'myproj-1'
         }
@@ -229,7 +243,7 @@ Describe "sessionWorkstream" {
         It "defaults to the current agent session" {
             Mock Get-CurrentAgentSessionId { 'from-helper' }
             $dir = (New-Item -ItemType Directory "TestDrive:\wrapper-default").FullName
-            & "$PSScriptRoot/../../pathbin/Set-SessionWorkstreamId.ps1" 'myproj-3' -WorkstreamDir $dir
+            & "$PSScriptRoot/../../pathbin/Set-SessionFocus.ps1" -WorkstreamId 'myproj-3' -WorkstreamDir $dir
 
             Read-SessionWorkstreamId 'from-helper' $dir | Should -Be 'myproj-3'
         }

@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -209,6 +210,92 @@ class TestPlanFile:
         assert sessionRecord.plan_file(_SID, tmp_path) == "a.md"
 
 
+class TestFocus:
+    def _plan(self, tmp_path, name="plan.md"):
+        p = tmp_path / "plans" / name
+        p.parent.mkdir(exist_ok=True)
+        p.write_text("# plan", encoding="utf-8")
+        return p
+
+    def test_sets_plan_and_workstream_id(self, tmp_path):
+        plan = self._plan(tmp_path)
+        sessionRecord.focus(_SID, plan_file=str(plan), workstream_id="12345", record_dir=tmp_path)
+
+        assert sessionRecord.read(_SID, tmp_path) == {"planFile": plan.resolve().as_posix(), "workstreamId": "12345"}
+
+    def test_leaves_other_fields_alone(self, tmp_path):
+        sessionRecord.update(_SID, {"harness": "pi", "workstreamId": "w"}, tmp_path)
+        plan = self._plan(tmp_path)
+        sessionRecord.focus(_SID, plan_file=str(plan), record_dir=tmp_path)
+
+        assert sessionRecord.read(_SID, tmp_path) == {"harness": "pi", "workstreamId": "w",
+                                                      "planFile": plan.resolve().as_posix()}
+
+    def test_stores_a_relative_plan_as_its_absolute_real_path_with_slashes(self, tmp_path, monkeypatch):
+        plan = self._plan(tmp_path)
+        monkeypatch.chdir(tmp_path)
+        sessionRecord.focus(_SID, plan_file="plans/plan.md", record_dir=tmp_path / "rec")
+
+        stored = sessionRecord.read(_SID, tmp_path / "rec")["planFile"]
+        assert stored == os.path.realpath(plan).replace("\\", "/")
+        assert "\\" not in stored
+
+    def test_rejects_a_plan_that_does_not_exist(self, tmp_path):
+        with pytest.raises(ValueError, match="No such plan file"):
+            sessionRecord.focus(_SID, plan_file=str(tmp_path / "missing.md"), record_dir=tmp_path)
+        assert sessionRecord.read(_SID, tmp_path) == {}
+
+    def test_the_same_plan_again_is_a_no_op_even_in_another_spelling(self, tmp_path):
+        plan = self._plan(tmp_path)
+        # pl seeds the record through `set`, in its own spelling of the path.
+        sessionRecord.update(_SID, {"planFile": str(plan).upper()}, tmp_path)
+
+        sessionRecord.focus(_SID, plan_file=str(plan), record_dir=tmp_path)
+
+        assert sessionRecord.read(_SID, tmp_path) == {"planFile": str(plan).upper()}
+
+    def test_the_same_workstream_id_again_is_a_no_op(self, tmp_path):
+        sessionRecord.update(_SID, {"workstreamId": "w"}, tmp_path)
+        sessionRecord.focus(_SID, workstream_id="w", record_dir=tmp_path)
+
+        assert sessionRecord.read(_SID, tmp_path) == {"workstreamId": "w"}
+
+    def test_refuses_to_change_a_held_plan_and_writes_nothing(self, tmp_path):
+        a, b = self._plan(tmp_path, "a.md"), self._plan(tmp_path, "b.md")
+        sessionRecord.focus(_SID, plan_file=str(a), record_dir=tmp_path)
+
+        with pytest.raises(ValueError, match=r"planFile.*a\.md.*b\.md.*--replace"):
+            sessionRecord.focus(_SID, plan_file=str(b), workstream_id="w", record_dir=tmp_path)
+
+        assert sessionRecord.read(_SID, tmp_path) == {"planFile": a.resolve().as_posix()}
+
+    def test_refuses_to_change_a_held_workstream_id(self, tmp_path):
+        sessionRecord.update(_SID, {"workstreamId": "first"}, tmp_path)
+
+        with pytest.raises(ValueError, match="workstreamId.*first.*second"):
+            sessionRecord.focus(_SID, workstream_id="second", record_dir=tmp_path)
+
+    def test_refuses_to_clear_a_held_field(self, tmp_path):
+        sessionRecord.update(_SID, {"workstreamId": "first"}, tmp_path)
+
+        with pytest.raises(ValueError, match="workstreamId"):
+            sessionRecord.focus(_SID, workstream_id="", record_dir=tmp_path)
+
+    def test_clearing_an_absent_field_is_a_no_op(self, tmp_path):
+        sessionRecord.update(_SID, {"harness": "pi"}, tmp_path)
+        sessionRecord.focus(_SID, workstream_id="", plan_file="", record_dir=tmp_path)
+
+        assert sessionRecord.read(_SID, tmp_path) == {"harness": "pi"}
+
+    def test_replace_changes_and_clears_held_fields(self, tmp_path):
+        a, b = self._plan(tmp_path, "a.md"), self._plan(tmp_path, "b.md")
+        sessionRecord.focus(_SID, plan_file=str(a), workstream_id="first", record_dir=tmp_path)
+
+        sessionRecord.focus(_SID, plan_file=str(b), workstream_id="", replace=True, record_dir=tmp_path)
+
+        assert sessionRecord.read(_SID, tmp_path) == {"planFile": b.resolve().as_posix()}
+
+
 def test_default_dir_is_this_repos_auto_sessionWorkstreams():
     prefs_root = Path(sessionRecord.__file__).parents[3]
     assert sessionRecord.default_dir() == prefs_root / "auto" / "sessionWorkstreams"
@@ -252,3 +339,18 @@ class TestCli:
         assert json.loads(capsys.readouterr().out) == {"workstreamId": "w"}
         assert sessionRecord.main(["set", "a b", "--harness=x", "--dir", str(tmp_path)]) == 1
         assert sessionRecord.main(["dir"]) == 0
+    def test_focus_sets_fields(self, tmp_path):
+        plan = tmp_path / "p.md"
+        plan.write_text("# p", encoding="utf-8")
+        r = self._run("focus", _SID, f"--plan-file={plan}", "--workstream-id=12345", "--dir", str(tmp_path / "rec"))
+        assert r.returncode == 0, r.stderr
+
+        assert sessionRecord.read(_SID, tmp_path / "rec") == {"planFile": plan.resolve().as_posix(), "workstreamId": "12345"}
+
+    def test_focus_conflict_fails_with_a_message_and_replace_overrides(self, tmp_path, capsys):
+        sessionRecord.update(_SID, {"workstreamId": "first"}, tmp_path)
+
+        assert sessionRecord.main(["focus", _SID, "--workstream-id=second", "--dir", str(tmp_path)]) == 1
+        assert "--replace" in capsys.readouterr().err
+        assert sessionRecord.main(["focus", _SID, "--workstream-id=second", "--replace", "--dir", str(tmp_path)]) == 0
+        assert sessionRecord.read(_SID, tmp_path) == {"workstreamId": "second"}
