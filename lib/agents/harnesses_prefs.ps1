@@ -5,7 +5,9 @@
 #
 # Properties, by consumer:
 #  - Launch-Plan.ps1: pickerKey (unique across harnesses), liveProcessName, liveCmdlineFilter,
-#    liveCwdMatch, sessionInfoStyle, sessionsDir, headlessFlag
+#    liveCwdMatch, headlessFlag, and the session-log adapters: sessionInfo ({ param($sessionId) }, the
+#    session's info, or $null with no log) and sessionModel ({ param($path) }, the model it last ran, or $null).
+#    A harness with no sessionInfo is launchable but not resumable through pl.
 #  - Invoke-AgentSession.ps1: supportsAddDir, contextArgStyle, additionalArgs, commitGrantArgs.
 #    copilot has its own case there (a file-based context injection these properties can't express).
 #  - Get-CurrentAgentSessionId: sessionIdEnvVar, the variable the harness sets in its agent shells.
@@ -18,7 +20,8 @@
         claude  = @{
             pickerKey        = 'C'
             liveProcessName  = 'claude.exe'
-            sessionInfoStyle = 'claude-projects'
+            sessionInfo      = { param([string] $sessionId) . "$PSScriptRoot/claudeSessionLog.ps1"; getClaudeSessionInfo $sessionId }
+            sessionModel     = { param([string] $path) . "$PSScriptRoot/claudeSessionLog.ps1"; getClaudeSessionModel $path }
             supportsAddDir   = $true
             contextArgStyle  = 'append-system-prompt'
             sessionIdEnvVar  = 'CLAUDE_CODE_SESSION_ID'

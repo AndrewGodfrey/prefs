@@ -478,6 +478,14 @@ function getLaunchPrompt([string] $phase, [string] $planFile, [string] $workflow
     return $prompt
 }
 
+# The opening prompt for a session continuing another (the picker's C). The full id lets the agent find
+# the predecessor's record and log; the log path, when pl knows it, saves it the search.
+function getContinuePrompt([string] $predecessorSid, [string] $planFile, [string] $logPath) {
+    $prompt = "This session continues session $predecessorSid, which worked on the plan $planFile."
+    if ($logPath) { $prompt += " Its log is $logPath." }
+    return $prompt + ' Please get the gist of where it left off, then continue its work.'
+}
+
 # The one-step contract for a headless launch: a run is one step per session, so the session does the
 # pointed-at step, wraps it in-session, and ends the turn - the loop reads the frontmatter it writes
 # and launches the next step. Its closing text is only recovered from the session log unless the run
@@ -489,13 +497,6 @@ function getHeadlessSessionInstruction {
            "the done file and advances the pointer). A design step's deliverable is the design itself — once it is " +
            "written into the step body, the step is done; if it has an implement half, record it in the step body as " +
            "a follow-up. End the turn with a short closing message naming what you stopped on if anything went wrong."
-}
-# The fixed-length part of the fresh row's label: what a phase-driven launch key will actually do, so
-# the row doubles as the check that the plan is in the state you thought. The next-step pointer is not
-# in here — it's the row's one unbounded field, and buildLaunchRowLabel puts it last.
-function getFreshRowPhaseLabel([string] $phase, [string] $workflow) {
-    $workflowName = if ($workflow) { $workflow } else { 'tick-tock' }
-    return "$phase · $workflowName"
 }
 
 # Pure dispatch for opening a plan: plan state + session availability → what to do.
@@ -557,10 +558,8 @@ function resumeWasRefused($entry, [string] $sid, [datetime] $launchedAt) {
 
 # One row of the launch picker. A session row is its short id, its start→last-active times, and what
 # it accomplished (its closing statement, or its first prompt when it never answered); the fresh row
-# carries the phase label (what a launch key will do), the cyclable model when the harness has a model
-# list (‹ ›, i.e. ←/→), and then the next-step pointer. The pointer goes last because a step title has
-# no length limit: ahead of the model field it pushes it past the console width, where the picker
-# truncates the line and the field you came to change is the part that disappears.
+# is the phase a fresh launch enters, then the next-step pointer, last because a step title has no
+# length limit. Harness and model are the launch widget's (getLaunchWidgetLines), not a row's.
 function buildLaunchRowLabel($row) {
     if ($row.kind -ne 'fresh') {
         $text = if ($row.info.accomplished) { $row.info.accomplished } else { $row.info.summary }
@@ -571,12 +570,7 @@ function buildLaunchRowLabel($row) {
         if ($row.info.startedAt) { $when = "$($row.info.startedAt.ToString('yyyy-MM-dd HH:mm')) → $when" }
         return "$(getShortId $row.info.sid)  $when  $text"
     }
-    $label = "(start fresh session)   $($row.phaseLabel)   $($row.harness)"
-    if ($row.modelList) {
-        $choice     = $row.modelList[$row.modelIndex]
-        $modelLabel = if ($choice.model) { "$($choice.displayName)  (cost x$($choice.relativeCost))" } else { $choice.displayName }
-        $label     += ": $modelLabel  ‹ ›"
-    }
+    $label = "(start fresh session)   $($row.phase)"
     if ($row.nextStep) { $label += "   $($row.nextStep)" }
     return $label
 }
@@ -609,37 +603,28 @@ function openProject($db, $entry, $liveSessionIds, [string] $launchKey = 'Enter'
         default { $action.intent }
     }
 
-    # Every fresh launch goes through the picker (a single "(start fresh session)" row when there
-    # are no sessions), so the inline fields below are always reachable. The row carries the entry
-    # and db plus the cyclable workflow/harness fields, so the picker's key handler can change them
-    # in place and persist — the same pattern as the model field.
-    $workflowList = @('tick-tock', 'step-review', 'branch-review')
-    $effectiveWorkflow = if ($planState.Workflow) { $planState.Workflow } else { 'tick-tock' }
-    $harnessPicker  = getHarnessPickerOptions
-    $harnessOptions = @($harnessPicker.Values)
-    $harnessIndex   = $harnessOptions.IndexOf($entry.harness)
-    if ($harnessIndex -lt 0) { $harnessIndex = 0 }
-    $freshRow = @{ kind = 'fresh'; harness = $entry.harness
-                   phaseLabel = getFreshRowPhaseLabel $phase $effectiveWorkflow
-                   entry = $entry; db = $db; phase = $phase; nextStep = $planState.First
-                   workflowList = $workflowList; workflowIndex = $workflowList.IndexOf($effectiveWorkflow)
-                   harnessList = $harnessOptions; harnessIndex = $harnessIndex }
-    $modelList = getModelList $entry.harness
-    if ($modelList) {
-        # Start on <default> (the last entry) — no --model arg, matching today's behavior.
-        $freshRow.modelList  = $modelList
-        $freshRow.modelIndex = $modelList.Count - 1
-    }
+    # Every launch goes through the picker (a single "(start fresh session)" row when there are no
+    # sessions), so the launch widget's settings are always reachable. Each row carries the widget, so
+    # the picker's key handler can change it in place; the widget follows the selection.
+    $widget   = newLaunchWidget $entry $db $planState.Workflow
+    $freshRow = @{ kind = 'fresh'; phase = $phase; nextStep = $planState.First; widget = $widget }
 
+    # The fresh row first, sessions below it: starting on a session row (defaultsToFreshPicker) is the exception.
     $rows = [System.Collections.Generic.List[object]]::new()
-    if ($offerResume -and $action.kind -eq 'resume') {
-        foreach ($info in ($infos | Select-Object -First 3)) { $rows.Add(@{ kind = 'session'; info = $info }) }   # older sessions stay in the db, unshown
-    }
     $rows.Add($freshRow)
-    $initial = if ($offerResume -and $action.kind -eq 'resume' -and -not (defaultsToFreshPicker $planState.State $entry.launches)) { 0 } else { $rows.Count - 1 }
+    if ($offerResume -and $action.kind -eq 'resume') {
+        # Older sessions stay in the db, unshown. Only the shown ones pay for reading their model.
+        foreach ($info in ($infos | Select-Object -First 3)) {
+            $rows.Add(@{ kind = 'session'; info = $info; harness = $entry.harness
+                         model = getSessionModel $entry.harness $info; widget = $widget })
+        }
+    }
+    $initial = if ($offerResume -and $action.kind -eq 'resume' -and -not (defaultsToFreshPicker $planState.State $entry.launches)) { 1 } else { 0 }
+    resetLaunchWidget $widget $rows[$initial]
 
-    $idx = pickFromList $rows { param($r) buildLaunchRowLabel $r } `
-        (getSessionPickerTitle $entry.planFile) $initial { param($item, $key) handleFreshRowKey $item $key }
+    $idx = pickFromList $rows { param($r) buildLaunchRowLabel $r } (getSessionPickerTitle $entry.planFile) $initial `
+        { param($item, $key) handleLaunchRowKey $item $key } { param($item) getLaunchWidgetLines $item.widget } `
+        { param($item) resetLaunchWidget $item.widget $item }
     if ($null -eq $idx) { return $false }
 
     # Both paths below spend a session on this unit. The count is how the next launch knows the
@@ -649,8 +634,12 @@ function openProject($db, $entry, $liveSessionIds, [string] $launchKey = 'Enter'
     $entry.launches++
     saveDb $db $dbPath
     clearRunReport
-    if ($rows[$idx].kind -eq 'session') {
-        $picked     = $rows[$idx].info
+    # A session row continues in a fresh session when C picked it, or its settings were changed (the widget
+    # still holds the picked row's: a move resets it, and picking doesn't move).
+    $pickedRow = $rows[$idx]
+    $continued = if ($pickedRow.kind -eq 'session' -and ($pickedRow.continue -or (launchWidgetChanged $widget))) { $pickedRow.info } else { $null }
+    if ($pickedRow.kind -eq 'session' -and -not $continued) {
+        $picked     = $pickedRow.info
         $resumeArgs = getResumeArgs $entry.harness $picked.sid
         $launchedAt = Get-Date
         $exitCode   = launchCl $entry.harness $entry.cwd $entry.planFile @resumeArgs
@@ -668,26 +657,35 @@ function openProject($db, $entry, $liveSessionIds, [string] $launchKey = 'Enter'
         return $true
     }
 
-    # fresh row picked
-    $freshPick   = $rows[$idx]
-    $freshModel  = if ($freshPick.modelList) { $freshPick.modelList[$freshPick.modelIndex].model } else { $null }
-    $modelArgs   = getModelArgs $freshModel
+    # A fresh launch, from the fresh row or continuing a session, with the widget's harness and model. On the
+    # fresh row that harness is the entry's (H writes it there); on a session row it may differ, for this launch.
+    $harness   = $widget.harness
+    $modelArgs = getModelArgs (getLaunchWidgetModel $widget)
+    # The widget's workflow, since W in the picker may have changed it after $planState was read.
+    $workflow  = $widget.workflowList[$widget.workflowIndex]
 
     # A fresh dispatch into refine/implement, on branch-review with a headless-capable harness, hands
-    # off to the unattended run instead of a single launch — see isBranchReviewLoopable.
-    if (isBranchReviewLoopable $planState.Workflow $phase $entry.harness $planState.Automatable $planState.First) {
+    # off to the unattended run instead of a single launch — see isBranchReviewLoopable. A continuation
+    # never does: the run starts each step from the plan alone, with no predecessor to read.
+    if (-not $continued -and (isBranchReviewLoopable $workflow $phase $harness $planState.Automatable $planState.First)) {
         $entry.cwd = normalizePath $PWD.Path
         saveDb $db $dbPath
         runBranchReviewRun $db $entry $modelArgs
         return $true
     }
 
-    $sessionArgs = getFreshSessionArgs $entry.harness $entry
-    $prompt      = getLaunchPrompt $phase $entry.planFile $planState.Workflow $planState.State
+    $sessionArgs = getFreshSessionArgs $harness $entry
+    if ($continued) {
+        # cl records the link in the new session's record (Invoke-AgentSession.ps1).
+        $sessionArgs = @($sessionArgs) + @("-ContinuedFrom:$(quoteClValue $continued.sid)")
+        $prompt      = getContinuePrompt $continued.sid $entry.planFile $continued.path
+    } else {
+        $prompt      = getLaunchPrompt $phase $entry.planFile $workflow $planState.State
+    }
 
     $entry.cwd = normalizePath $PWD.Path
     saveDb $db $dbPath
-    $exitCode = launchCl $entry.harness $entry.cwd $entry.planFile @modelArgs @sessionArgs $prompt
+    $exitCode = launchCl $harness $entry.cwd $entry.planFile @modelArgs @sessionArgs $prompt
     showLaunchError $exitCode
     return $true
 }
@@ -788,21 +786,6 @@ function getPostflightStopReason([int] $exitCode, [bool] $progressed, [string] $
     if ($exitCode -ne 0)  { return "the session exited with code $exitCode" }
     if (-not $progressed) { return 'the step made no progress' }
     return $null
-}
-
-# The last assistant_text a session logged, or $null when the log is missing or has none. A
-# completed headless turn ends on its closing assistant_text, so this is what the session said when
-# it stopped — the only place a deliberately-stopped run records its reason if the run report doesn't
-# carry it (see the plan step for the log tail shape it relies on).
-function getSessionFinalText([string] $logPath) {
-    if (-not (Test-Path -LiteralPath $logPath)) { return $null }
-    $text = $null
-    foreach ($line in (Get-Content -LiteralPath $logPath)) {
-        if (-not $line.Trim()) { continue }
-        try { $event = $line | ConvertFrom-Json } catch { continue }
-        if ($event.type -eq 'assistant_text' -and $event.content) { $text = [string] $event.content }
-    }
-    return $text
 }
 
 function getRunReportPath { return "$home/prat/auto/context/plan-run-report.json" }
@@ -931,9 +914,9 @@ function runBranchReviewRun($db, $entry, [string[]] $modelArgs) {
     $endHeadings = if (Test-Path -LiteralPath $entry.planFile) { @((Get-PlanState -PlanFile $entry.planFile).StepHeadings) } else { @() }
     $stepsClosed = getStepsClosedByRun $runStart $endHeadings
     # The last session's closing text is its only record of a deliberate stop - a run that advanced
-    # nothing reads as "stuck" without it, so the report carries it when the log has one.
-    $descriptor = getHarnessDescriptor $entry.harness
-    $finalText  = if ($lastSessionId -and $descriptor.sessionsDir) { getSessionFinalText "$($descriptor.sessionsDir)/$lastSessionId.jsonl" } else { $null }
+    # nothing reads as "stuck" without it, so the report carries it when the log has one. A completed headless
+    # turn ends on it, so it's the session's `accomplished`, as its harness's session-log adapter reads it.
+    $finalText = if ($lastSessionId) { (@(getSessionInfos @($lastSessionId) $entry.harness) | Select-Object -First 1).accomplished } else { $null }
     $report = newRunReport $entry.planFile $stepsClosed $stopReason $lastSessionId $finalText
     writeRunReport $report
     sendRunNotification $report
@@ -1216,111 +1199,23 @@ function showLaunchError([int] $exitCode) {
     }
 }
 
-# Resumable-session lookup
-function getSessionInfos($sessionIds, [string] $projectsRoot = "$home/.claude/projects", [string] $harness = 'claude') {
+# Resumable-session lookup, through the harness's own session-log adapter (its registry entry's sessionInfo,
+# which knows where its logs are and how to read them): a session is resumable when the adapter finds its log.
+# Most recently active first.
+function getSessionInfos($sessionIds, [string] $harness) {
     $descriptor = getHarnessDescriptor $harness
-    if ($descriptor -and $descriptor.sessionInfoStyle -eq 'claude-projects') { return getClaudeSessionInfos $sessionIds $projectsRoot }
-    if ($descriptor -and $descriptor.sessionsDir) { return getFlatSessionInfos $sessionIds $descriptor.sessionsDir }
-    return @()
+    if (-not $descriptor -or -not $descriptor.sessionInfo) { return @() }
+    $infos = @(foreach ($sid in @($sessionIds | Where-Object { $_ })) { & $descriptor.sessionInfo $sid })
+    return @($infos | Where-Object { $_ } | Sort-Object lastActive -Descending)
 }
 
-# A session is resumable when its jsonl exists under the CC projects root (searching all project
-# dirs avoids reimplementing CC's cwd→dirname rule; the files are sync-backed, so cross-machine
-# sessions count too). Most-recent-first by jsonl mtime.
-function getClaudeSessionInfos($sessionIds, [string] $projectsRoot) {
-    $infos = @()
-    foreach ($sid in @($sessionIds | Where-Object { $_ })) {
-        $jsonl = @(Get-ChildItem -Path "$projectsRoot/*/$sid.jsonl" -File -ErrorAction Ignore) | Select-Object -First 1
-        if (-not $jsonl) { continue }
-        $infos += [pscustomobject]@{
-            sid        = $sid
-            lastActive = $jsonl.LastWriteTime
-            summary    = getSessionSummary $jsonl
-        }
-    }
-    return @($infos | Sort-Object lastActive -Descending)
-}
-
-# For harnesses whose sessions are in flat dir structure (no per-project
-# subdirs, no sessions-index.json), so the lookup is a direct path check rather than a recursive
-# search.
-function getFlatSessionInfos($sessionIds, [string] $sessionsDir) {
-    $infos = @()
-    foreach ($sid in @($sessionIds | Where-Object { $_ })) {
-        $jsonl = Get-Item -LiteralPath "$sessionsDir/$sid.jsonl" -ErrorAction Ignore
-        if (-not $jsonl) { continue }
-        $infos += [pscustomobject]@{
-            sid          = $sid
-            lastActive   = $jsonl.LastWriteTime
-            startedAt    = getFlatSessionStart $jsonl
-            summary      = getFlatSessionSummary $jsonl
-            accomplished = getFlatSessionAccomplishment $jsonl
-        }
-    }
-    return @($infos | Sort-Object lastActive -Descending)
-}
-
-# Session title for the picker: the first logged user_message event's content (truncated), or the
-# session id when the log has none (e.g. a session that never completed a turn).
-function getFlatSessionSummary($jsonlItem) {
-    foreach ($line in (Get-Content -LiteralPath $jsonlItem.FullName)) {
-        if (-not $line.Trim()) { continue }
-        try { $event = $line | ConvertFrom-Json } catch { continue }
-        if ($event.type -eq 'user_message' -and $event.content) {
-            $content = [string] $event.content
-            if ($content.Length -gt 60) { return $content.Substring(0, 57) + '...' }
-            return $content
-        }
-    }
-    return $jsonlItem.BaseName
-}
-
-# The session's start time: the first logged event's `ts`, local. A head read suffices — the first
-# event is at the top of the file. $null when the log has no timestamped event (or the log is gone).
-function getFlatSessionStart($jsonlItem) {
-    foreach ($line in (Get-Content -LiteralPath $jsonlItem.FullName -TotalCount 5 -ErrorAction Ignore)) {
-        if (-not $line.Trim()) { continue }
-        try { $event = $line | ConvertFrom-Json } catch { continue }
-        if ($event.ts) { return [datetime] $event.ts }
-    }
-    return $null
-}
-
-# The session's closing statement: the last assistant_text in the log — what it ended up saying, the
-# "what this session accomplished" a picker row needs. It sits within the last ~75 lines of a real
-# log, so the last 100 lines always contain it. Read the whole file and slice the last 100 in memory
-# rather than using -Tail: a plain Get-Content is fast (≈10 ms on a 2.7 MB log) while Get-Content
-# -Tail N is pathologically slow on these logs (≈1.2 s for -Tail 100, ~15 ms per requested line) —
-# that was the pl launch/Enter hang, one slow -Tail per session. '' when there is none.
-function getFlatSessionAccomplishment($jsonlItem) {
-    $text = ''
-    $tail = @(Get-Content -LiteralPath $jsonlItem.FullName -ErrorAction Ignore) | Select-Object -Last 100
-    foreach ($line in $tail) {
-        if (-not $line.Trim()) { continue }
-        try { $event = $line | ConvertFrom-Json } catch { continue }
-        if ($event.type -eq 'assistant_text' -and $event.content) { $text = [string] $event.content }
-    }
-    return $text
-}
-
-# Session title for picker display, from CC's sessions-index.json cache (may be missing or
-# stale): summary → firstPrompt (truncated) → the session id.
-function getSessionSummary($jsonlItem) {
-    $indexPath = Join-Path $jsonlItem.DirectoryName 'sessions-index.json'
-    $indexEntry = $null
-    if (Test-Path -LiteralPath $indexPath) {
-        try {
-            $index = Get-Content $indexPath -Raw | ConvertFrom-Json
-            $indexEntry = @($index.entries | Where-Object { $_.sessionId -eq $jsonlItem.BaseName }) | Select-Object -First 1
-        } catch { }
-    }
-    if ($indexEntry -and $indexEntry.summary) { return $indexEntry.summary }
-    if ($indexEntry -and $indexEntry.firstPrompt) {
-        $fp = $indexEntry.firstPrompt
-        if ($fp.Length -gt 60) { return $fp.Substring(0, 57) + '...' }
-        return $fp
-    }
-    return $jsonlItem.BaseName
+# The model a session last ran with: what a resume would run, so the launch widget can show it. $null when its log
+# doesn't say. Read through the harness's adapter (its registry entry's sessionModel), as getSessionInfos is.
+function getSessionModel([string] $harness, $info) {
+    if (-not $info.path) { return $null }
+    $descriptor = getHarnessDescriptor $harness
+    if (-not $descriptor -or -not $descriptor.sessionModel) { return $null }
+    return & $descriptor.sessionModel $info.path
 }
 
 function getAvailablePlanFiles([string] $plansDir) {
@@ -1436,8 +1331,12 @@ function registerProject($db, $orphans, $liveSessionIds, $sessionHarness = @{}) 
 
 # $onKey (optional): called as `& $onKey $items[$selected] $key` for every key the picker doesn't
 # handle itself, to mutate the selected item in place — e.g. cycling a field shown in its label.
-# It returns whether it changed anything. Callers that don't pass it get those keys as no-ops.
-function pickFromList($items, $labelFn, $title, [int] $initialSelected = 0, $onKey = $null) {
+# It returns whether it changed anything, or 'select' to pick the selected item as Enter does.
+# Callers that don't pass it get those keys as no-ops.
+# $footerFn (optional): `& $footerFn $items[$selected]` gives lines shown under the list, re-derived on every render.
+# $onSelect (optional): `& $onSelect $items[$selected]` when the selection moves to another item. It isn't called
+# for the initial item: the caller sets up whatever that one needs before calling.
+function pickFromList($items, $labelFn, $title, [int] $initialSelected = 0, $onKey = $null, $footerFn = $null, $onSelect = $null) {
     $selected = [Math]::Min([Math]::Max(0, $initialSelected), @($items).Count - 1)
     $labels   = @($items | ForEach-Object { & $labelFn $_ })
 
@@ -1453,9 +1352,13 @@ function pickFromList($items, $labelFn, $title, [int] $initialSelected = 0, $onK
             Write-Host "$prefix$label" -ForegroundColor $fg
         }
         Write-Host ''
+        if ($footerFn) {
+            foreach ($line in @(& $footerFn $items[$selected])) { Write-Host $line -ForegroundColor DarkCyan }
+        }
         Write-Host '  [↑↓] navigate  [Enter] select  [Esc] cancel' -ForegroundColor DarkCyan
 
         $key = readListKey
+        $before = $selected
         switch ($key.Key) {
             'UpArrow'    { $selected = if ($selected -gt 0) { $selected - 1 } else { [Math]::Max(0, $labels.Count - 1) } }
             'DownArrow'  { $selected = if ($selected -lt ($labels.Count - 1)) { $selected + 1 } else { 0 } }
@@ -1464,8 +1367,15 @@ function pickFromList($items, $labelFn, $title, [int] $initialSelected = 0, $onK
             # Labels are only re-derived here, after a mutation — not on every render — so callers
             # whose label function does real work (e.g. openUntracked's file-reading getPlanTitle)
             # don't pay for it on every Up/Down keystroke, only when something actually changed.
-            default      { if ($onKey -and (& $onKey $items[$selected] $key)) { $labels = @($items | ForEach-Object { & $labelFn $_ }) } }
+            default      {
+                if (-not $onKey) { break }
+                $outcome = & $onKey $items[$selected] $key
+                # String on the left: `$true -eq 'select'` coerces 'select' to a bool and holds.
+                if ('select' -eq $outcome) { return $selected }
+                if ($outcome) { $labels = @($items | ForEach-Object { & $labelFn $_ }) }
+            }
         }
+        if ($onSelect -and $selected -ne $before) { $null = & $onSelect $items[$selected] }
     }
 }
 
@@ -1661,36 +1571,130 @@ function cycleIndex([int] $index, [int] $count, [int] $direction) {
     return (($index + $direction) % $count + $count) % $count
 }
 
-# Cycles one of the fresh row's inline fields — 'model', 'workflow', or 'harness' — in place, and
-# reports whether it moved, so the picker knows to re-derive the labels the field shows in. A session
-# row has none, and a row without a given field (no model list, no harness options) leaves it alone.
-function advanceFreshRowField($row, [string] $field, [int] $direction) {
-    if ($row.kind -ne 'fresh' -or -not $row["${field}List"]) { return $false }
-    $row["${field}Index"] = cycleIndex $row["${field}Index"] @($row["${field}List"]).Count $direction
+# --- The launch widget ---
+
+# The launch picker's settings, shown under its list (getLaunchWidgetLines): the harness and model a launch from
+# the selected row will use, and the plan's workflow. One widget for the whole picker, re-set on every move
+# (resetLaunchWidget): a session row starts on the session's own harness and model, so Enter resumes it, and
+# changing either makes Enter continue it in a fresh session instead; the fresh row starts on the entry's harness
+# and <default>. Moving discards a change, so returning to a session shows its own settings again.
+function newLaunchWidget($entry, $db, [string] $workflow) {
+    $workflowList = @('tick-tock', 'step-review', 'branch-review')
+    $effective    = if ($workflow) { $workflow } else { 'tick-tock' }
+    return @{
+        entry = $entry; db = $db
+        workflowList = $workflowList; workflowIndex = $workflowList.IndexOf($effective)
+        harnessList = @((getHarnessPickerOptions).Values); harnessIndex = 0
+        rowKind = $null; harness = $null; modelList = $null; modelIndex = 0
+        ownHarness = $null; ownModel = $null; ownModelIndex = 0
+    }
+}
+
+# A session row carries its own harness and model (`harness`, `model`: openProject reads them from its log).
+function resetLaunchWidget($widget, $row) {
+    $widget.rowKind = $row.kind
+    if ($row.kind -eq 'session') {
+        $widget.ownHarness = $row.harness
+        $widget.ownModel   = $row.model
+    } else {
+        $widget.ownHarness = $widget.entry.harness
+        $widget.ownModel   = $null
+    }
+    setLaunchWidgetHarness $widget $widget.ownHarness
+    $widget.ownModelIndex = $widget.modelIndex
+}
+
+# Points the widget at $harness and its model list. On a session row's own harness the model starts on the
+# session's own; one the list lacks is appended as is (an unknown one as "(unknown model)", launching with no
+# --model). Otherwise the model starts on <default>.
+function setLaunchWidgetHarness($widget, [string] $harness) {
+    $widget.harness      = $harness
+    $widget.harnessIndex = [Math]::Max(0, @($widget.harnessList).IndexOf($harness))
+    $list = [System.Collections.Generic.List[object]]::new()
+    $modelList = getModelList $harness
+    if ($modelList) { $list.AddRange([object[]] @($modelList)) }
+    if ($widget.rowKind -eq 'session' -and $harness -eq $widget.ownHarness) {
+        $own = -1
+        if ($widget.ownModel) {
+            for ($i = 0; $i -lt $list.Count; $i++) { if ($list[$i].model -eq $widget.ownModel) { $own = $i; break } }
+        }
+        if ($own -lt 0) {
+            $name = if ($widget.ownModel) { $widget.ownModel } else { '(unknown model)' }
+            $list.Add([pscustomobject]@{ displayName = $name; model = $widget.ownModel; relativeCost = $null })
+            $own = $list.Count - 1
+        }
+        $widget.modelIndex = $own
+    } else {
+        $widget.modelIndex = [Math]::Max(0, $list.Count - 1)
+    }
+    $widget.modelList = if ($list.Count) { $list } else { $null }
+}
+
+# Whether a session row's settings differ from the session's own, which makes Enter a continuation.
+function launchWidgetChanged($widget) {
+    return ($widget.harness -ne $widget.ownHarness) -or ($widget.modelIndex -ne $widget.ownModelIndex)
+}
+
+# The model a launch passes as --model; $null for none.
+function getLaunchWidgetModel($widget) {
+    if (-not $widget.modelList) { return $null }
+    return $widget.modelList[$widget.modelIndex].model
+}
+
+function getLaunchWidgetLines($widget) {
+    $action = if ($widget.rowKind -ne 'session') { 'start a fresh session' }
+              elseif (launchWidgetChanged $widget) { 'continue in a fresh session' }
+              else { 'resume' }
+    $settings = $widget.harness
+    $keys     = '[H] harness'
+    if ($widget.modelList) {
+        $choice    = $widget.modelList[$widget.modelIndex]
+        $settings += ": $($choice.displayName)"
+        if ($choice.relativeCost) { $settings += " (cost x$($choice.relativeCost))" }
+        $keys = "‹ › model  $keys"
+    }
+    if ($widget.rowKind -eq 'session') { $keys += '  [C] continue in a fresh session' }
+    return @("  Enter: $action   $settings   $keys", "  [W] workflow: $($widget.workflowList[$widget.workflowIndex])")
+}
+
+# Cycles one of the widget's fields — 'model', 'workflow', or 'harness' — in place, and reports whether it moved.
+# A field with no list (no model list, no harness options) is left alone.
+function advanceWidgetField($widget, [string] $field, [int] $direction) {
+    if (-not $widget["${field}List"]) { return $false }
+    $widget["${field}Index"] = cycleIndex $widget["${field}Index"] @($widget["${field}List"]).Count $direction
     return $true
 }
 
-# pickFromList's $onKey for the launch picker: ←/→ cycle the model, W cycles the workflow (a
-# plan-file write, prompting the commit grant on the transition into branch-review), H cycles the
-# harness (a db write). Each writes immediately so the launch reads the new value. The phase itself
-# no longer cycles here — Enter/P/D are separate keys on the outer list, chosen before the picker opens.
-function handleFreshRowKey($row, $key) {
+# pickFromList's $onKey for the launch picker. ←/→ cycle the widget's model; H its harness, with that harness's
+# model list; W the plan's workflow (a plan-file write, prompting the commit grant on the transition into
+# branch-review). On the fresh row H also writes the entry's harness; on a session row it's for this launch only,
+# since entry.harness decides whose session store pl lists. C on a session row picks it to continue in a fresh
+# session with the shown settings (see openProject). The phase doesn't cycle here — Enter/P/D are separate keys on
+# the outer list, chosen before the picker opens.
+function handleLaunchRowKey($row, $key) {
+    $widget = $row.widget
     switch ($key.Key) {
-        'LeftArrow'  { return (advanceFreshRowField $row 'model' -1) }
-        'RightArrow' { return (advanceFreshRowField $row 'model' 1) }
+        'C' {
+            if ($row.kind -eq 'session') {
+                $row.continue = $true
+                return 'select'
+            }
+        }
+        'LeftArrow'  { return (advanceWidgetField $widget 'model' -1) }
+        'RightArrow' { return (advanceWidgetField $widget 'model' 1) }
         'W' {
-            if (advanceFreshRowField $row 'workflow' 1) {
-                $wf = $row.workflowList[$row.workflowIndex]
-                writeWorkflow $row.entry.planFile $row.entry.cwd $wf
-                $row.phaseLabel = getFreshRowPhaseLabel $row.phase $wf
+            if (advanceWidgetField $widget 'workflow' 1) {
+                writeWorkflow $widget.entry.planFile $widget.entry.cwd $widget.workflowList[$widget.workflowIndex]
                 return $true
             }
         }
         'H' {
-            if (advanceFreshRowField $row 'harness' 1) {
-                $row.harness = $row.harnessList[$row.harnessIndex]
-                $row.entry.harness = $row.harness
-                saveDb $row.db $dbPath
+            if (advanceWidgetField $widget 'harness' 1) {
+                setLaunchWidgetHarness $widget $widget.harnessList[$widget.harnessIndex]
+                if ($row.kind -eq 'fresh') {
+                    $widget.entry.harness = $widget.harness
+                    saveDb $widget.db $dbPath
+                }
                 return $true
             }
         }

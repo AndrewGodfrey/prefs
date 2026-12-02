@@ -19,6 +19,7 @@ BeforeAll {
     Mock Get-AgentHarnessContributions { harnessLayers }
     # Seeding would otherwise write real records into prefs's auto dir; sessionWorkstream.Tests.ps1 covers the write.
     Mock Set-SessionRecord { }
+    Mock Set-SessionFocus { }
 }
 
 Describe "Invoke-AgentSession" {
@@ -216,6 +217,46 @@ Describe "Invoke-AgentSession" {
             & $script -Harness 'copilot' -LaunchHook $hook -Context $ctx
 
             $captured.instructions | Should -BeNullOrEmpty
+        }
+
+        It "records the predecessor of a continuing session, with the launch's plan, before the hook runs" {
+            Mock Set-SessionFocus { $captured.focusedBeforeHook = -not $captured.allArgs }
+            $pred = 'fedcba98-4567-89ef-0123-456789abcdef'
+
+            & $script -Harness 'claude' -LaunchHook $hook -Context $ctx -PlanFile $plan -ContinuedFrom $pred '--session-id' $sid
+
+            Should -Invoke Set-SessionFocus -Times 1 -Exactly -ParameterFilter {
+                $SessionId -eq $sid -and $ContinuedFrom -eq $pred -and $PlanFile -eq 'C:/plans/myplan.md'
+            }
+            $captured.focusedBeforeHook | Should -BeTrue
+            $captured.allArgs | Should -Not -Contain $pred
+        }
+
+        It "lets focus copy the predecessor's plan when the launch names none" {
+            # A bound -PlanFile '' would clear the record's plan, so it has to be absent, not empty.
+            Mock Set-SessionFocus { $captured.focusParams = @($PesterBoundParameters.Keys) }
+            $pred = 'fedcba98-4567-89ef-0123-456789abcdef'
+
+            & $script -Harness 'claude' -LaunchHook $hook -Context $ctx -ContinuedFrom $pred '--session-id' $sid
+
+            $captured.focusParams | Should -Contain 'ContinuedFrom'
+            $captured.focusParams | Should -Not -Contain 'PlanFile'
+        }
+
+        It "doesn't call focus for a launch that continues nothing" {
+            & $script -Harness 'claude' -LaunchHook $hook -Context $ctx -PlanFile $plan '--session-id' $sid
+
+            Should -Invoke Set-SessionFocus -Times 0 -Exactly
+        }
+
+        It "warns and launches anyway when recording the predecessor fails" {
+            Mock Set-SessionFocus { throw 'no such plan' }
+            Mock Write-Warning { }
+
+            & $script -Harness 'claude' -LaunchHook $hook -Context $ctx -PlanFile $plan -ContinuedFrom 'sid-x' '--session-id' $sid
+
+            Should -Invoke Write-Warning -Times 1 -Exactly -ParameterFilter { $Message -like '*no such plan*' }
+            $captured.allArgs | Should -Contain $sid
         }
     }
 

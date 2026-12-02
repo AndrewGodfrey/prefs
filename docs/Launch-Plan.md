@@ -116,51 +116,72 @@ In `step-review` and `branch-review` the `refine` prompt asks for the implementa
 there doesn't stop at the phase boundary. Each phase's prompt is handed the plan's `workflow`, so a
 later phase can vary with the mode the same way.
 
-The fresh row's label (`buildLaunchRowLabel`) is the phase and the workflow (`getFreshRowPhaseLabel`),
-the harness and its inline fields, and then the next-step pointer when one is set — e.g.
-`(start fresh session)   implement · branch-review   claude: Sonnet  (cost x1)  ‹ ›   Step 9: The launch UI`
-— so it doubles as the check that the plan is in the state you thought before you commit to a launch.
-The pointer is last because a step title has no length limit, and the picker truncates a label that
-overflows the console width: anything after the title would be the part that vanishes.
+The fresh row's label (`buildLaunchRowLabel`) is the phase and then the next-step pointer when one is set — e.g.
+`(start fresh session)   implement   Step 9: The launch UI` — so it doubles as the check that the plan is in the
+state you thought before you commit to a launch. The phase is only on the fresh row: a resume sends no prompt, and
+a continuation sends its own. The pointer is last because a step title has no length limit, and the picker
+truncates a label that overflows the console width: anything after the title would be the part that vanishes.
 
 Every launch goes through the same picker (`pickFromList`), even with zero sessions — the
-"(start fresh session)" row is always present, so its inline fields are always reachable. For
-`Enter` and `P`, when sessions are resumable, the 3 most recently active are listed above it; older
-associations stay in the db, unshown. `D` never offers to resume — it's a way to talk, not to
-continue whatever a live session was doing, so its picker always shows the fresh row alone.
+"(start fresh session)" row is always present, and always first. For `Enter` and `P`, when sessions are
+resumable, the 3 most recently active are listed below it; older associations stay in the db, unshown. `D` never offers to resume — it's
+a way to talk, not to continue whatever a live session was doing, so its picker always shows the fresh row alone.
 
 Default selection (`defaultsToFreshPicker`): the most-recent session row until a launch has been counted
 against the current unit (the frontmatter `launches` count — see States below), and the fresh row after
 that, on the grounds that the sessions on offer have already spent themselves on this unit and the plan
 file carries the phase forward. The two review states are the exception and always start on the session
-row: the session under review is the one that refined the step or did the work.
+row: the session under review is the one that refined the step or did the work. With the fresh row first,
+starting on a session row below it reads as the exception it is.
 
-- **Resume**: the picked session's id rides `--resume`/`--resume=` on `cl`'s command line, so any pl
-  instance's next command-line scan (see Live-session detection below) sees it live immediately — no
-  hook or pre-write needed. A nonzero exit drops that session id from the entry only when the resume was
-  refused, meaning the session log never moved while the child ran (`resumeWasRefused`); a session that
-  ran and then died keeps its place, since it is the one most worth resuming. The plan stays tracked
-  either way.
+- **Resume** (Enter on a session row, its settings unchanged): the picked session's id rides
+  `--resume`/`--resume=` on `cl`'s command line, so any pl instance's next command-line scan (see Live-session
+  detection below) sees it live immediately — no hook or pre-write needed. A nonzero exit drops that session id
+  from the entry only when the resume was refused, meaning the session log never moved while the child ran
+  (`resumeWasRefused`); a session that ran and then died keeps its place, since it is the one most worth resuming.
+  The plan stays tracked either way.
 - **Fresh**: the entry's cwd is refreshed to the current directory and the phase's prompt is passed
   to `cl`, with a session id when the harness's launcher doesn't supply one (`getFreshSessionArgs`).
+- **Continue** (see below): a fresh launch that carries a listed session's work on.
 
-### Inline fields (fresh row)
+### The launch widget
 
-The fresh row carries three inline fields, each cycled by a key and re-derived into the row's label:
-- **Model** — ←/→. Present only when `Get-AgentModelList` is on PATH (an optional, de-supplied command)
-  and covers the entry's harness: cost-sorted choices plus a trailing `<default>` (no `--model` arg —
-  the harness applies its own default), which is the initial selection. Otherwise the field is absent
-  and launches carry no `--model` arg.
-- **Workflow** — `W`. Cycles `tick-tock` → `step-review` → `branch-review` (wraps), and writes
-  immediately through `Set-PlanState`, so the launch reads the new value. Cycling into `branch-review`
-  runs the commit-grant prompt (`setCommitGrant`), the same flow the main list's `W` uses. The
-  main-list `W` screen stays as the repair path for a plan you haven't launched into yet.
-- **Harness** — `H`. Cycles the picker-keyed harnesses (the same set the main list's `H` offers) and
-  writes immediately to the db entry, so the launch uses the new harness.
+Under the list, one widget shows what a launch from the selected row will use (`getLaunchWidgetLines`):
+
+```
+  Enter: resume   claude: Opus (cost x5)   ‹ › model  [H] harness  [C] continue in a fresh session
+  [W] workflow: step-review
+```
+
+It follows the selection (`pickFromList`'s `$onSelect` → `resetLaunchWidget`). On a session row it starts on the
+session's own harness and model, read from its log (`getSessionModel`, below), so `Enter: resume`. On the fresh row
+it starts on the entry's harness and `<default>`. Moving to another row discards a change, so returning to a
+session shows its own settings again.
+
+- **Model** — ←/→. The choices come from `Get-AgentModelList` when it's on PATH (an optional, de-supplied
+  command) and covers the harness: cost-sorted, plus a trailing `<default>` (no `--model` arg — the harness
+  applies its own default). A session's own model that the list lacks is added as is, or as "(unknown model)"
+  when its log doesn't say (launching with no `--model`). With no list and no session model, the widget shows
+  the harness alone.
+- **Harness** — `H`. Cycles the picker-keyed harnesses (the same set the main list's `H` offers), with that
+  harness's model list. On the fresh row it writes the db entry, so later launches use it too. On a session row
+  it's for this launch only: the entry's harness decides whose session store pl lists, so a continuation in
+  another harness isn't offered later (a known gap: pl lists one harness's sessions per plan).
+- **Workflow** — `W`. Cycles `tick-tock` → `step-review` → `branch-review` (wraps), and writes immediately through
+  `Set-PlanState`; the launch's prompt and branch-review dispatch use the new value. Cycling into `branch-review`
+  runs the commit-grant prompt (`setCommitGrant`), the same flow the main list's `W` uses. The main-list `W`
+  screen stays as the repair path for a plan you haven't launched into yet.
+
+Changing the harness or model on a session row turns Enter into a continuation, and `Enter:` says so. There's no
+resume with a different model: a harness may refuse a provider switch on resume, and a switch within one is the
+harness's own business.
+
+`getSessionModel` is the model a resume would run, read through the harness's `sessionModel` adapter (see
+Configuration). Only the shown rows pay for the read.
 
 ### Session rows
 
-A session is resumable when its log is in its harness's session log store (see Configuration).
+A session is resumable when its harness's `sessionInfo` adapter finds its log (see Configuration).
 Recency is the log's LastWriteTime, most recent first.
 
 Each row (`buildLaunchRowLabel`) is the session's short id (first 8 chars of the sid, `getShortId`),
@@ -170,12 +191,22 @@ its time, and its text:
 <shortid>  <start> → <last>  <text>
 ```
 
-`<last>` is the log's LastWriteTime. `<start>` is the first logged event's `ts`, where the store's log
-format has one; otherwise the row shows `<last>` alone.
+`<last>` is the log's LastWriteTime. `<start>` is when the session started, where the adapter reports it;
+otherwise the row shows `<last>` alone.
 
-The text is the session's closing statement (its last `assistant_text`, `getFlatSessionAccomplishment`),
-newlines collapsed so the row stays one line, when the store records one; otherwise its summary: the
-store's own index summary where it keeps one, else the first prompt (truncated to 60 chars), else the sid.
+The text is the session's closing statement (`accomplished`), newlines collapsed so the row stays one line,
+where the adapter reports one; otherwise its `summary` (each adapter's own: e.g. Claude Code's index summary, or
+the first prompt truncated to 60 chars), else the sid.
+
+### Continue a session in a fresh one (C)
+
+`C` on a session row launches a fresh session that carries that one's work on: the model-change case, or a session
+that ran out of context, with the widget's harness and model as shown (the session's own unless changed). Enter
+does the same once those are changed (`launchWidgetChanged`). `handleLaunchRowKey` marks the row, and
+`pickFromList` returns it. The launch is otherwise a fresh
+one (new session id, cwd refresh, launch count), never a branch-review run. Its prompt (`getContinuePrompt`) names
+the predecessor's id, the plan and the predecessor's log, and pl passes `-ContinuedFrom` to `cl` (see "The
+session's plan" below).
 
 ## O / R / S / W / H / V / C
 
@@ -223,7 +254,10 @@ writes it, with the harness, into the session's record (`prefs/lib/agents/sessio
 `--session-id`/`--resume` id on the command line, so a later resume without pl still finds the plan. A session
 launched without one gets its plan when its agent recognizes it (`Set-SessionFocus`, from the
 `update-session-focus` skill). A session started to continue another copies that one's plan and workstream id
-(`Set-SessionFocus -ContinuedFrom`), and its record's `continuedFrom` names the predecessor.
+(`Set-SessionFocus -ContinuedFrom`), and its record's `continuedFrom` names the predecessor. pl's `C` has
+`Invoke-AgentSession.ps1` do that at launch, from `cl`'s `-ContinuedFrom`, with the launch's plan in place of the
+predecessor's. A fresh copilot session has no id to record it under, so there the prompt naming the predecessor is
+what gets its agent to record the link.
 
 Consumers read it from the record (`Get-SessionPlanFile`, or `sessionRecord.plan_file` in Python):
 
@@ -302,7 +336,7 @@ doesn't also fire one identical "done" notification per step.
 
 After `cl` exits, pl rebuilds its context and re-enters the TUI with the exited plan re-selected. `Q`/`Esc`
 are the only real exits. Combined with accumulating `sessionIds`, this gives the instruction-reload cycle:
-quit CC → land in pl → Enter → pick the session row (↑ from the fresh row, which the launch just counted
+quit CC → land in pl → Enter → pick the session row (↓ from the fresh row, which the launch just counted
 against the unit — see Default selection above).
 
 A failure has to survive that re-entry to be readable, which is what `buildChildCommand`'s trailing
@@ -354,8 +388,10 @@ Deliberately deferred as of 2026-07; presence files carrying live session ids is
   resume one specific past session non-interactively. The properties pl reads: `pickerKey` (offered in
   the `H` menu), `liveProcessName`/`liveCmdlineFilter` (live-process scan; the filter matters when the
   process name alone is too generic, e.g. a bare interpreter shared by unrelated processes),
-  `liveCwdMatch` (cwd-match fallback for a harness whose command line carries one), and the session
-  log store: either `sessionsDir`, a flat `<sessionsDir>/<sid>.jsonl` (`getFlatSessionInfos`/
-  `getFlatSessionSummary`), or `sessionInfoStyle = 'claude-projects'`, Claude Code's
-  `~/.claude/projects/*/<sid>.jsonl` with its `sessions-index.json` (that root is fixed, whichever harness
-  declares the style). A custom harness with neither is still launchable, just not resumable through pl.
+  `liveCwdMatch` (cwd-match fallback for a harness whose command line carries one), and the session-log
+  adapters, scriptblocks that keep each harness's log location and format with its registry entry:
+  `sessionInfo` (`{ param($sessionId) }` → the session's `sid`, `path`, `lastActive`, `summary`, and optionally
+  `startedAt`/`accomplished`, or `$null` when it has no log) and `sessionModel` (`{ param($path) }` → the model it
+  last ran, as `Get-AgentModelList` names it where it can, or `$null`). prefs supplies Claude Code's
+  (`lib/agents/claudeSessionLog.ps1`); a layer that adds a harness supplies that harness's. A harness with no
+  `sessionInfo` is still launchable, just not resumable through pl.

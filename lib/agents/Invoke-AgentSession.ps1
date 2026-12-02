@@ -12,6 +12,8 @@ param(
     [string[]]    $CommitRepo,
     # The plan this launch works on (pl passes it); recorded in the session's record, where readers find it.
     [string]      $PlanFile,
+    # The session this launch continues (pl's continue action), recorded as the new session's predecessor.
+    [string]      $ContinuedFrom,
     [Parameter(ValueFromRemainingArguments = $true)] [string[]] $PassThroughArgs
 )
 
@@ -122,6 +124,13 @@ $launchSessionId = getLaunchSessionId $PassThroughArgs
 if ($launchSessionId) {
     try {
         Set-SessionRecord -SessionId $launchSessionId -Harness $Harness -PlanFile $PlanFile
+        if ($ContinuedFrom) {
+            # The launch's plan goes in explicitly, so a predecessor on record with another plan can't make
+            # focus refuse the whole write. Its note (the predecessor had nothing to copy) is for an agent.
+            $focusArgs = @{ SessionId = $launchSessionId; ContinuedFrom = $ContinuedFrom }
+            if ($PlanFile) { $focusArgs.PlanFile = $PlanFile }
+            $null = Set-SessionFocus @focusArgs
+        }
     } catch {
         Write-Warning "Couldn't seed the session record: $_"
     }

@@ -8,7 +8,7 @@ Describe "Resolve-AgentHarnessDescriptors" {
     It "returns the selected harnesses in the top layer's order, merging each one's properties across layers" {
         $contributions = @(
             @{ harnesses = @{ alpha = @{ pickerKey = 'A'; liveProcessName = 'alpha.exe' }; beta = @{ pickerKey = 'B' } } }
-            @{ selected = @('beta', 'alpha'); harnesses = @{ alpha = @{ pickerKey = 'X'; sessionsDir = 'C:/s' } } }
+            @{ selected = @('beta', 'alpha'); harnesses = @{ alpha = @{ pickerKey = 'X'; headlessFlag = '--x' } } }
         )
 
         $r = @(Resolve-AgentHarnessDescriptors $contributions)
@@ -16,7 +16,7 @@ Describe "Resolve-AgentHarnessDescriptors" {
         @($r.name) | Should -Be @('beta', 'alpha')
         $r[1].pickerKey       | Should -Be 'X'
         $r[1].liveProcessName | Should -Be 'alpha.exe'
-        $r[1].sessionsDir     | Should -Be 'C:/s'
+        $r[1].headlessFlag    | Should -Be '--x'
     }
 
     It "takes the selection from the highest layer that declares one" {

@@ -6,7 +6,7 @@ BeforeAll {
     Import-Module "$home/prat/lib/PratBase/PratBase.psd1" -Force
     . "$PSScriptRoot/Launch-Plan.ps1"
 
-    # The harness layers with prefs's real built-ins and a stand-in for de's (per-machine) selection.
+    # The harness layers with prefs's real built-ins, and a stand-in for de's (per-machine) selection.
     # For `Mock Get-AgentHarnessContributions`.
     function harnessLayers([string[]] $selected, [hashtable] $harnesses = @{}) {
         @((& "$PSScriptRoot/../lib/agents/harnesses_prefs.ps1"), @{ selected = $selected; harnesses = $harnesses })
@@ -1099,128 +1099,247 @@ Describe "cycleIndex" {
     }
 }
 
-Describe "advanceFreshRowField" {
+Describe "advanceWidgetField" {
     It "advances the named field's index, wrapping, and reports the mutation" {
-        $row = @{ kind = 'fresh'; modelList = @(1, 2, 3); modelIndex = 2 }
+        $widget = @{ modelList = @(1, 2, 3); modelIndex = 2 }
 
-        $changed = advanceFreshRowField $row 'model' 1
+        $changed = advanceWidgetField $widget 'model' 1
 
-        $row.modelIndex | Should -Be 0
-        $changed        | Should -BeTrue
+        $widget.modelIndex | Should -Be 0
+        $changed           | Should -BeTrue
     }
 
     It "cycles any named field the same way, not just 'model'" {
-        $row = @{ kind = 'fresh'; fooList = @(1, 2); fooIndex = 0 }
+        $widget = @{ fooList = @(1, 2); fooIndex = 0 }
 
-        advanceFreshRowField $row 'foo' 1
+        advanceWidgetField $widget 'foo' 1
 
-        $row.fooIndex | Should -Be 1
+        $widget.fooIndex | Should -Be 1
     }
 
-    It "is a no-op for a session row" {
-        $row = @{ kind = 'session'; modelList = @(1, 2, 3); modelIndex = 0 }
+    It "is a no-op for a field with no list" {
+        $widget = @{ modelList = $null; modelIndex = 0 }
 
-        $changed = advanceFreshRowField $row 'model' 1
+        $changed = advanceWidgetField $widget 'model' 1
 
-        $row.modelIndex | Should -Be 0
-        $changed        | Should -BeFalse
-    }
-
-    It "is a no-op for a fresh row without that field" {
-        $row = @{ kind = 'fresh' }
-
-        $changed = advanceFreshRowField $row 'model' 1
-
-        $row.ContainsKey('modelIndex') | Should -BeFalse
-        $changed                       | Should -BeFalse
+        $widget.modelIndex | Should -Be 0
+        $changed           | Should -BeFalse
     }
 }
 
-Describe "handleFreshRowKey" {
+Describe "launch widget" {
     BeforeAll {
-        $script:freshKeyPlansRoot = ((New-Item -ItemType Directory "TestDrive:\plans-freshkey").FullName -replace '\\', '/').TrimEnd('/')
+        $script:widgetPlansRoot = ((New-Item -ItemType Directory "TestDrive:\plans-widget").FullName -replace '\\', '/').TrimEnd('/')
 
-        function newFreshRow { return @{ kind = 'fresh'; modelList = @(1, 2, 3); modelIndex = 0 } }
-
-        # A fresh row carrying the workflow and harness fields the picker cycles, plus the entry/db it
-        # persists into. $workflow defaults to tick-tock; a real plan file backs the workflow write.
-        function newCyclableFreshRow([string] $name, [string] $workflow = 'tick-tock', [string] $harness = 'claude') {
-            $plan = "$script:freshKeyPlansRoot/$name.md"
-            Set-Content $plan @("# $name", "", "## Step 1: first")
-            if ($workflow) { $null = Set-PlanState -PlanFile $plan -Workflow $workflow }
-            $entry = [pscustomobject]@{planFile = $plan; cwd = 'C:/de'; sessionIds = @(); harness = $harness}
-            $db    = [System.Collections.Generic.List[object]]::new(); $db.Add($entry)
-            $wf    = if ($workflow) { $workflow } else { 'tick-tock' }
-            $wfList = @('tick-tock', 'step-review', 'branch-review')
-            $hList  = @('claude', 'customtool')
-            return @{
-                kind = 'fresh'; entry = $entry; db = $db; phase = 'implement'; nextStep = 'Step 1: first'
-                harness = $harness
-                phaseLabel = "implement · $wf"
-                workflowList = $wfList; workflowIndex = $wfList.IndexOf($wf)
-                harnessList = $hList; harnessIndex = $hList.IndexOf($harness)
+        # mytool's list has the session's model; claude's doesn't. Costs give a deterministic order.
+        function widgetModelTable {
+            @{
+                mytool   = @{ local = @{ displayName = 'Local'; model = 'local';  relativeCost = 0 }
+                            opus  = @{ displayName = 'Opus';  model = 'opus-x'; relativeCost = 5 } }
+                claude = @{ sonnet = @{ displayName = 'Sonnet'; model = 'Sonnet'; relativeCost = 2 } }
             }
         }
+
+        function newWidget([string] $entryHarness = 'mytool', [string] $workflow = 'step-review') {
+            $entry = [pscustomobject]@{ planFile = "$script:widgetPlansRoot/w.md"; cwd = 'C:/de'; sessionIds = @(); harness = $entryHarness }
+            $db    = [System.Collections.Generic.List[object]]::new(); $db.Add($entry)
+            return newLaunchWidget $entry $db $workflow
+        }
+
+        function sessionRow($widget, [string] $model, [string] $harness = 'mytool') {
+            return @{ kind = 'session'; info = [pscustomobject]@{ sid = 'sid-1' }; harness = $harness; model = $model; widget = $widget }
+        }
+        function freshRow($widget) { return @{ kind = 'fresh'; phase = 'implement'; widget = $widget } }
     }
 
-    It "Left and Right cycle the model" {
-        $row = newFreshRow
-
-        handleFreshRowKey $row ([pscustomobject]@{Key = 'RightArrow'}) | Should -BeTrue
-        $row.modelIndex | Should -Be 1
-        handleFreshRowKey $row ([pscustomobject]@{Key = 'LeftArrow'})  | Should -BeTrue
-        $row.modelIndex | Should -Be 0
+    BeforeEach {
+        Mock tryInvokeAgentModelList { widgetModelTable }
+        Mock getHarnessPickerOptions { [ordered]@{ P = 'mytool'; C = 'claude' } }
+        Mock saveDb { }
     }
 
-    It "W cycles the workflow forward and persists it to the plan file" {
-        $row = newCyclableFreshRow 'wf-1'   # starts tick-tock
-        $plan = $row.entry.planFile
+    It "on the fresh row: the entry's harness, on the default model" {
+        $widget = newWidget 'claude'
 
-        $changed = handleFreshRowKey $row ([pscustomobject]@{Key = 'W'})
+        resetLaunchWidget $widget (freshRow $widget)
 
-        $changed | Should -BeTrue
+        $widget.harness            | Should -Be 'claude'
+        getLaunchWidgetModel $widget | Should -BeNullOrEmpty
+        $widget.modelList[$widget.modelIndex].displayName | Should -Be '<default>'
+    }
+
+    It "on a session row: the session's own harness and model, so Enter resumes" {
+        $widget = newWidget 'mytool'
+
+        resetLaunchWidget $widget (sessionRow $widget 'opus-x')
+
+        $widget.harness              | Should -Be 'mytool'
+        getLaunchWidgetModel $widget | Should -Be 'opus-x'
+        launchWidgetChanged $widget  | Should -BeFalse
+        (getLaunchWidgetLines $widget)[0] | Should -BeLike '*Enter: resume*mytool: Opus*'
+    }
+
+    It "a session model the list doesn't have shows raw, and launches as is" {
+        $widget = newWidget 'claude'
+
+        resetLaunchWidget $widget (sessionRow $widget 'claude-opus-9' 'claude')
+
+        getLaunchWidgetModel $widget      | Should -Be 'claude-opus-9'
+        (getLaunchWidgetLines $widget)[0] | Should -BeLike '*claude: claude-opus-9*'
+    }
+
+    It "a session whose log names no model shows it as unknown, and launches with no --model" {
+        $widget = newWidget 'claude'
+
+        resetLaunchWidget $widget (sessionRow $widget $null 'claude')
+
+        getLaunchWidgetModel $widget      | Should -BeNullOrEmpty
+        (getLaunchWidgetLines $widget)[0] | Should -BeLike '*unknown*'
+    }
+
+    It "changing the model on a session row turns Enter into a continuation" {
+        $widget = newWidget 'mytool'
+        $row    = sessionRow $widget 'local'
+        resetLaunchWidget $widget $row
+
+        handleLaunchRowKey $row ([pscustomobject]@{Key = 'RightArrow'}) | Should -BeTrue
+
+        getLaunchWidgetModel $widget      | Should -Be 'opus-x'
+        launchWidgetChanged $widget       | Should -BeTrue
+        (getLaunchWidgetLines $widget)[0] | Should -BeLike '*Enter: continue in a fresh session*'
+
+        handleLaunchRowKey $row ([pscustomobject]@{Key = 'LeftArrow'}) | Should -BeTrue
+        launchWidgetChanged $widget | Should -BeFalse
+    }
+
+    It "H on a session row switches harness and model list for this launch, leaving the entry's harness alone" {
+        $widget = newWidget 'mytool'
+        $row    = sessionRow $widget 'opus-x'
+        resetLaunchWidget $widget $row
+
+        handleLaunchRowKey $row ([pscustomobject]@{Key = 'H'}) | Should -BeTrue
+
+        $widget.harness                      | Should -Be 'claude'
+        @($widget.modelList.displayName)     | Should -Be @('Sonnet', '<default>')
+        launchWidgetChanged $widget          | Should -BeTrue
+        $widget.entry.harness                | Should -Be 'mytool'
+        Should -Invoke saveDb -Times 0 -Exactly
+    }
+
+    It "H back to the session's own harness restores its own model, so Enter resumes again" {
+        $widget = newWidget 'mytool'
+        $row    = sessionRow $widget 'opus-x'
+        resetLaunchWidget $widget $row
+
+        handleLaunchRowKey $row ([pscustomobject]@{Key = 'H'})
+        handleLaunchRowKey $row ([pscustomobject]@{Key = 'H'})
+
+        getLaunchWidgetModel $widget | Should -Be 'opus-x'
+        launchWidgetChanged $widget  | Should -BeFalse
+    }
+
+    It "H on the fresh row persists the harness to the entry, with the new harness's models" {
+        $widget = newWidget 'mytool'
+        $row    = freshRow $widget
+        resetLaunchWidget $widget $row
+
+        handleLaunchRowKey $row ([pscustomobject]@{Key = 'H'}) | Should -BeTrue
+
+        $widget.entry.harness            | Should -Be 'claude'
+        @($widget.modelList.displayName) | Should -Be @('Sonnet', '<default>')
+        Should -Invoke saveDb -Times 1 -Exactly
+    }
+
+    It "moving to another row discards a change" {
+        $widget = newWidget 'mytool'
+        $row    = sessionRow $widget 'local'
+        resetLaunchWidget $widget $row
+        handleLaunchRowKey $row ([pscustomobject]@{Key = 'RightArrow'})
+
+        resetLaunchWidget $widget (freshRow $widget)
+        resetLaunchWidget $widget $row
+
+        getLaunchWidgetModel $widget | Should -Be 'local'
+    }
+
+    It "W cycles the plan's workflow, writes it, and shows it on its own line" {
+        $plan = "$script:widgetPlansRoot/w.md"
+        Set-Content $plan @('# w', '', '## Step 1: first')
+        $widget = newWidget 'mytool' 'tick-tock'
+        $row    = freshRow $widget
+        resetLaunchWidget $widget $row
+
+        handleLaunchRowKey $row ([pscustomobject]@{Key = 'W'}) | Should -BeTrue
+
         (Get-PlanState -PlanFile $plan).Workflow | Should -Be 'step-review'
-        $row.phaseLabel | Should -Match 'step-review'
+        (getLaunchWidgetLines $widget)[1]        | Should -Be '  [W] workflow: step-review'
     }
 
     It "W into branch-review also prompts for and writes the commit grant" {
-        $row = newCyclableFreshRow 'wf-2' 'step-review'   # W → branch-review
-        $plan = $row.entry.planFile
+        $plan = "$script:widgetPlansRoot/w.md"
+        Set-Content $plan @('# w', '', '## Step 1: first')
+        $widget = newWidget 'mytool' 'step-review'
+        $row    = freshRow $widget
+        resetLaunchWidget $widget $row
         Mock getRepoBranch { 'myBranch' }
         Mock Read-Host { param($Prompt) if ($Prompt -match 'Branch') { '' } else { 'de, prat' } }
 
-        handleFreshRowKey $row ([pscustomobject]@{Key = 'W'})
+        handleLaunchRowKey $row ([pscustomobject]@{Key = 'W'})
 
-        $result = Get-PlanState -PlanFile $plan
-        $result.Workflow     | Should -Be 'branch-review'
-        $result.CommitBranch | Should -Be 'myBranch'
+        (Get-PlanState -PlanFile $plan).CommitBranch | Should -Be 'myBranch'
     }
 
-    It "W does not prompt for a grant when cycling to tick-tock or step-review" {
-        $row = newCyclableFreshRow 'wf-3'   # tick-tock → step-review
-        $plan = $row.entry.planFile
-        Mock Read-Host { throw 'should not prompt' }
+    It "offers C only on a session row" {
+        $widget = newWidget 'mytool'
+        resetLaunchWidget $widget (freshRow $widget)
+        (getLaunchWidgetLines $widget)[0] | Should -Not -BeLike '*`[C`]*'
+        (getLaunchWidgetLines $widget)[0] | Should -BeLike '*Enter: start a fresh session*'
 
-        handleFreshRowKey $row ([pscustomobject]@{Key = 'W'})
-
-        (Get-PlanState -PlanFile $plan).Workflow | Should -Be 'step-review'
+        resetLaunchWidget $widget (sessionRow $widget 'local')
+        (getLaunchWidgetLines $widget)[0] | Should -BeLike '*`[C`] continue in a fresh session*'
     }
 
-    It "H cycles the harness forward and writes it to the entry and the db" {
-        $row = newCyclableFreshRow 'h-1'   # claude (index 0) → customtool
-        Mock saveDb { }
+    It "names a priced model's cost, and no cost for the default model" {
+        $widget = newWidget 'mytool'
+        resetLaunchWidget $widget (sessionRow $widget 'opus-x')
+        (getLaunchWidgetLines $widget)[0] | Should -BeLike '*Opus (cost x5)*'
 
-        $changed = handleFreshRowKey $row ([pscustomobject]@{Key = 'H'})
+        resetLaunchWidget $widget (freshRow $widget)
+        (getLaunchWidgetLines $widget)[0] | Should -Not -BeLike '*cost*'
+    }
 
-        $changed | Should -BeTrue
-        $row.entry.harness | Should -Be 'customtool'
-        Should -Invoke saveDb -Times 1
+    It "a harness with no model list shows the harness alone, and ←/→ do nothing" {
+        Mock tryInvokeAgentModelList { $null }
+        $widget = newWidget 'mytool'
+        $row    = freshRow $widget
+        resetLaunchWidget $widget $row
+
+        handleLaunchRowKey $row ([pscustomobject]@{Key = 'RightArrow'}) | Should -BeFalse
+        getLaunchWidgetModel $widget      | Should -BeNullOrEmpty
+        (getLaunchWidgetLines $widget)[0] | Should -BeLike '*Enter: start a fresh session   mytool   *'
+    }
+}
+
+Describe "handleLaunchRowKey" {
+    It "C on a session row marks it to continue in a fresh session, and selects it" {
+        $row = @{ kind = 'session'; info = [pscustomobject]@{ sid = 'sid-1' }; widget = @{} }
+
+        handleLaunchRowKey $row ([pscustomobject]@{Key = 'C'}) | Should -Be 'select'
+        $row.continue | Should -BeTrue
+    }
+
+    It "C on the fresh row does nothing: there's no session to continue" {
+        $row = @{ kind = 'fresh'; widget = @{} }
+
+        handleLaunchRowKey $row ([pscustomobject]@{Key = 'C'}) | Should -BeFalse
+        $row.ContainsKey('continue') | Should -BeFalse
     }
 
     It "ignores any other key" {
-        $row = newFreshRow
+        $row = @{ kind = 'fresh'; widget = @{ modelList = @(1, 2); modelIndex = 0 } }
 
-        handleFreshRowKey $row ([pscustomobject]@{Key = 'X'}) | Should -BeFalse
+        handleLaunchRowKey $row ([pscustomobject]@{Key = 'X'}) | Should -BeFalse
+        $row.widget.modelIndex | Should -Be 0
     }
 }
 
@@ -1382,6 +1501,47 @@ Describe "pickFromList" {
         Mock readListKey { $keys.Dequeue() }
 
         pickFromList @('a', 'b') { param($i) $i } | Should -Be 0
+    }
+    It "returns the selected index when onKey answers 'select', as Enter does" {
+        $keys = [System.Collections.Generic.Queue[object]]::new()
+        $keys.Enqueue([pscustomobject]@{Key = 'DownArrow'})
+        $keys.Enqueue([pscustomobject]@{Key = 'C'})
+        Mock readListKey { $keys.Dequeue() }
+        $onKey = { param($i, $k) if ($k.Key -eq 'C') { 'select' } else { $false } }
+
+        pickFromList @('a', 'b', 'c') { param($i) $i } 'title' 0 $onKey | Should -Be 1
+    }
+
+    It "renders the caller's footer for the selected item, below the list, on every render" {
+        $keys = [System.Collections.Generic.Queue[object]]::new()
+        $keys.Enqueue([pscustomobject]@{Key = 'DownArrow'})
+        $keys.Enqueue([pscustomobject]@{Key = 'Enter'})
+        Mock readListKey { $keys.Dequeue() }
+        $script:writes = [System.Collections.Generic.List[string]]::new()
+        Mock Write-Host { param($Object) $script:writes.Add([string]$Object) }
+
+        pickFromList @('a', 'b') { param($i) $i } 'title' 0 $null { param($i) "footer for $i" } | Out-Null
+
+        $script:writes | Should -Contain 'footer for a'
+        $script:writes | Should -Contain 'footer for b'
+        $script:writes.IndexOf('footer for a') | Should -BeGreaterThan $script:writes.IndexOf('  b')
+    }
+
+    It "calls onSelect with the newly selected item when the selection moves, not when it stays" {
+        $keys = [System.Collections.Generic.Queue[object]]::new()
+        $keys.Enqueue([pscustomobject]@{Key = 'DownArrow'})
+        $keys.Enqueue([pscustomobject]@{Key = 'UpArrow'})
+        $keys.Enqueue([pscustomobject]@{Key = 'Enter'})
+        $keys.Enqueue([pscustomobject]@{Key = 'DownArrow'})   # the one-item list: wraps onto itself
+        $keys.Enqueue([pscustomobject]@{Key = 'Enter'})
+        Mock readListKey { $keys.Dequeue() }
+        # Not `$selected`: the hook runs inside pickFromList, whose own $selected would shadow it.
+        $visited = [System.Collections.Generic.List[object]]::new()
+
+        pickFromList @('a', 'b') { param($i) $i } 'title' 0 $null $null { param($i) $visited.Add($i) } | Out-Null
+        pickFromList @('only') { param($i) $i } 'title' 0 $null $null { param($i) $visited.Add($i) } | Out-Null
+
+        @($visited) | Should -Be @('b', 'a')
     }
 }
 
@@ -1680,12 +1840,12 @@ Describe "openProject" {
         $db    = newDb $entry
         Mock getSessionInfos { @(newInfo 'old-sid' (Get-Date)) }
         $script:pickerInitial = $null
-        Mock pickFromList { $script:pickerInitial = $initialSelected; return 1 }   # the fresh row
+        Mock pickFromList { $script:pickerInitial = $initialSelected; return 0 }   # the fresh row, first
 
         $result = openProject $db $entry @()
 
         $result                               | Should -BeTrue
-        $script:pickerInitial                 | Should -Be 0        # no launch counted against this unit yet, so the most recent session is the default
+        $script:pickerInitial                 | Should -Be 1        # no launch counted against this unit yet, so the most recent session (below the fresh row) is the default
         (Get-PlanState -PlanFile $plan).State | Should -Be 'ready-to-implement'
         $script:launched.rest                 | Should -Contain "Please do the next step in $plan"
         @($entry.sessionIds)                  | Should -Contain "old-sid"   # kept, alongside the new fresh session id
@@ -1697,13 +1857,13 @@ Describe "openProject" {
         $db    = newDb $entry
         Mock getSessionInfos { @(newInfo 'sid-1' (Get-Date)) }
         $script:pickerItems = $null
-        Mock pickFromList { $script:pickerItems = $items; return 0 }
+        Mock pickFromList { $script:pickerItems = $items; return 1 }
 
         $result = openProject $db $entry @()
 
         $result                     | Should -BeTrue
         @($script:pickerItems)      | Should -HaveCount 2
-        $script:pickerItems[1].kind | Should -Be 'fresh'
+        $script:pickerItems[0].kind | Should -Be 'fresh'
         $script:launched.rest       | Should -Contain "--resume"
         $script:launched.rest       | Should -Contain "sid-1"
         @($entry.sessionIds)        | Should -Be @("sid-1")    # not clobbered
@@ -1714,7 +1874,7 @@ Describe "openProject" {
         $entry = newEntry $plan @("sid-1")
         $db    = newDb $entry
         Mock getSessionInfos { @(newInfo 'sid-1' (Get-Date)) }
-        Mock pickFromList { return 1 }    # the fresh row (after 1 session)
+        Mock pickFromList { return 0 }    # the fresh row, first
 
         $result = openProject $db $entry @()
 
@@ -1725,8 +1885,8 @@ Describe "openProject" {
     }
 
     It "default picker selection: the most recent session until a launch has worked on this unit" -TestCases @(
-        @{ Launches = 0; ExpectedInitial = 0 }
-        @{ Launches = 1; ExpectedInitial = 2 }   # after the 2 session rows
+        @{ Launches = 0; ExpectedInitial = 1 }   # the most recent session, below the fresh row
+        @{ Launches = 1; ExpectedInitial = 0 }   # the fresh row, first
     ) {
         param($Launches, $ExpectedInitial)
         $plan  = newPlan "res-default-$Launches" 'ready-to-implement'
@@ -1760,7 +1920,7 @@ Describe "openProject" {
         $entry = newEntry $plan @("sid-1")
         $db    = newDb $entry
         Mock getSessionInfos { @(newInfo 'sid-1' (Get-Date)) }
-        Mock pickFromList { return 0 }   # the session row
+        Mock pickFromList { return 1 }   # the session row
 
         openProject $db $entry @()
 
@@ -1773,7 +1933,7 @@ Describe "openProject" {
         $entry = newEntry $plan @("sid-1")
         $db    = newDb $entry
         Mock getSessionInfos { @(newInfo 'sid-1' (Get-Date)) }
-        Mock pickFromList { return 0 }   # the session row
+        Mock pickFromList { return 1 }   # the session row
 
         openProject $db $entry @()
 
@@ -1802,7 +1962,7 @@ Describe "openProject" {
         $entry = newEntry $plan @("sid-1")
         $db    = newDb $entry
         Mock getSessionInfos { @(newInfo 'sid-1' (Get-Date)) }
-        Mock pickFromList { return 0 }
+        Mock pickFromList { return 1 }   # the session row
 
         openProject $db $entry @()
 
@@ -1820,7 +1980,7 @@ Describe "openProject" {
             newInfo 'sid-4' (Get-Date '2026-06-01')
         ) }
         $script:pickerItems = $null
-        Mock pickFromList { $script:pickerItems = $items; return 1 }
+        Mock pickFromList { $script:pickerItems = $items; return 2 }   # sid-2, the second session row
 
         openProject $db $entry @()
 
@@ -1872,7 +2032,7 @@ Describe "openProject" {
         $entry = newEntry $plan @("sid-1", "sid-2")
         $db    = newDb $entry
         Mock getSessionInfos { @(newInfo 'sid-1' (Get-Date).AddMinutes(-5)) }
-        Mock pickFromList { return 0 }
+        Mock pickFromList { return 1 }   # the session row
         Mock launchCl { return 1 }
 
         $result = openProject $db $entry @()
@@ -1889,7 +2049,7 @@ Describe "openProject" {
         $entry = newEntry $plan @("sid-1", "sid-2")
         $db    = newDb $entry
         Mock getSessionInfos { @(newInfo 'sid-1' (Get-Date).AddMinutes(1)) }
-        Mock pickFromList { return 0 }
+        Mock pickFromList { return 1 }   # the session row
         Mock launchCl { return 1 }
 
         $result = openProject $db $entry @()
@@ -1922,7 +2082,7 @@ Describe "openProject" {
         $entry = newEntry $plan @("sid-1") 'copilot'
         $db    = newDb $entry
         Mock getSessionInfos { @(newInfo 'sid-1' (Get-Date)) }
-        Mock pickFromList { return 0 }
+        Mock pickFromList { return 1 }   # the session row
 
         openProject $db $entry @()
 
@@ -1935,7 +2095,7 @@ Describe "openProject" {
         $entry = newEntry $plan @("sid-1") 'claude'
         $db    = newDb $entry
         Mock getSessionInfos { @(newInfo 'sid-1' (Get-Date)) }
-        Mock pickFromList { return 0 }
+        Mock pickFromList { return 1 }   # the session row
 
         openProject $db $entry @()
 
@@ -1957,28 +2117,30 @@ Describe "openProject" {
         $script:pickerItems[0].kind | Should -Be 'fresh'
     }
 
-    It "the fresh row carries the entry and db, so the picker's key handler can persist workflow and harness" {
+    It "every row carries the one widget, set up on the entry, the db and the plan's workflow" {
         $plan  = newPlan 'fresh-carries' 'ready-to-implement'
-        $entry = newEntry $plan @() 'other'
+        $entry = newEntry $plan @("sid-1") 'other'
         $db    = newDb $entry
         Mock Get-AgentHarnessContributions { harnessLayers @('customtool', 'other') @{ customtool = @{ pickerKey = 'C' }; other = @{ pickerKey = 'O' } } }
+        Mock getSessionInfos { @(newInfo 'sid-1' (Get-Date)) }
         $script:pickerItems = $null
-        Mock pickFromList { $script:pickerItems = $items; return 0 }
+        Mock pickFromList { $script:pickerItems = $items; return $null }
 
         openProject $db $entry @()
 
-        $row = $script:pickerItems[0]
-        $row.entry | Should -Be $entry
-        $row.db    | Should -Be $db
-        @($row.workflowList) | Should -Be @('tick-tock', 'step-review', 'branch-review')
-        $row.workflowIndex   | Should -Be 0   # absent workflow counts as tick-tock
-        @($row.harnessList)  | Should -Be @('customtool', 'other')
+        $widget = $script:pickerItems[1].widget
+        $script:pickerItems[0].widget | Should -Be $widget
+        $widget.entry | Should -Be $entry
+        $widget.db    | Should -Be $db
+        @($widget.workflowList) | Should -Be @('tick-tock', 'step-review', 'branch-review')
+        $widget.workflowIndex   | Should -Be 0   # absent workflow counts as tick-tock
+        @($widget.harnessList)  | Should -Be @('customtool', 'other')
         # Non-zero index: a missing IndexOf (leaving $null, which the guard would mask to 0) must fail this.
-        $row.harnessIndex    | Should -Be 1
+        $widget.harnessIndex    | Should -Be 1
     }
 
-    It "fresh row exposes a cost-sorted model list starting at <default> when the harness has one" {
-        $plan  = newPlan 'model-list' 'ready-to-implement'
+    It "the widget starts on the initially selected row" {
+        $plan  = newPlan 'widget-initial' 'ready-to-implement'
         $entry = newEntry $plan
         $db    = newDb $entry
         Mock tryInvokeAgentModelList { @{ claude = @{
@@ -1986,25 +2148,31 @@ Describe "openProject" {
             large = @{ displayName = 'Opus';  model = 'Opus';  relativeCost = 5 }
         } } }
         $script:pickerItems = $null
-        Mock pickFromList { $script:pickerItems = $items; return 0 }
+        Mock pickFromList { $script:pickerItems = $items; return $null }
 
         openProject $db $entry @()
 
-        $freshRow = $script:pickerItems[0]
-        @($freshRow.modelList.displayName) | Should -Be @('Haiku', 'Opus', '<default>')
-        $freshRow.modelIndex               | Should -Be 2
+        $widget = $script:pickerItems[0].widget
+        $widget.harness                  | Should -Be 'claude'
+        @($widget.modelList.displayName) | Should -Be @('Haiku', 'Opus', '<default>')
+        $widget.modelIndex               | Should -Be 2
     }
 
-    It "fresh row carries the entry's harness, so the label can name it" {
-        $plan  = newPlan 'harness-label' 'ready-to-implement'
-        $entry = newEntry $plan @() 'copilot'
+    It "hands the picker the widget's lines as its footer, and resets the widget on each move" {
+        $plan  = newPlan 'widget-wiring' 'ready-to-implement'
+        $entry = newEntry $plan @("sid-1")
         $db    = newDb $entry
-        $script:pickerItems = $null
-        Mock pickFromList { $script:pickerItems = $items; return 0 }
+        Mock getSessionInfos { @(newInfo 'sid-1' (Get-Date)) }
+        $script:pickerArgs = $null
+        Mock pickFromList { $script:pickerArgs = @{ items = $items; footerFn = $footerFn; onSelect = $onSelect }; return $null }
 
         openProject $db $entry @()
 
-        $script:pickerItems[0].harness | Should -Be 'copilot'
+        $items = $script:pickerArgs.items
+        & $script:pickerArgs.onSelect $items[0]
+        (& $script:pickerArgs.footerFn $items[0])[0] | Should -BeLike '*Enter: start a fresh session*'
+        & $script:pickerArgs.onSelect $items[1]
+        (& $script:pickerArgs.footerFn $items[1])[0] | Should -BeLike '*Enter: resume*'
     }
 
     It "picking a non-default model passes --model through to launchCl before the prompt" {
@@ -2015,7 +2183,7 @@ Describe "openProject" {
             large = @{ displayName = 'Opus'; model = 'Opus'; relativeCost = 5 }
         } } }
         Mock pickFromList {
-            $items[0].modelIndex = 0   # cycle away from <default> to Opus
+            $items[0].widget.modelIndex = 0   # cycle away from <default> to Opus
             return 0
         }
 
@@ -2026,14 +2194,14 @@ Describe "openProject" {
         $script:launched.rest     | Should -Contain "Please do the next step in $plan"
     }
 
-    It "picking the default model row omits --model" {
+    It "picking the default model omits --model" {
         $plan  = newPlan 'model-default' 'ready-to-implement'
         $entry = newEntry $plan
         $db    = newDb $entry
         Mock tryInvokeAgentModelList { @{ claude = @{
             large = @{ displayName = 'Opus'; model = 'Opus'; relativeCost = 5 }
         } } }
-        Mock pickFromList { return 0 }   # default initial selection is <default>
+        Mock pickFromList { return 0 }   # the widget starts on <default>
 
         openProject $db $entry @()
 
@@ -2041,59 +2209,86 @@ Describe "openProject" {
         $script:launched.rest     | Should -Not -Contain '--model'
     }
 
-    It "session rows never carry a model field" {
-        $plan  = newPlan 'model-resume' 'ready-to-implement'
+    It "harness with no model list: no --model arg" {
+        $plan  = newPlan 'model-none' 'ready-to-implement'
+        $entry = newEntry $plan
+        $db    = newDb $entry
+
+        openProject $db $entry @()
+
+        $script:launched.rest | Should -Not -Contain '--model'
+        $script:launched.rest | Should -Contain "Please do the next step in $plan"
+    }
+
+    It "a session row carries the session's own harness and model, read from its log" {
+        $plan  = newPlan 'session-model' 'ready-to-implement'
+        $entry = newEntry $plan @("sid-1")
+        $db    = newDb $entry
+        Mock getSessionInfos { @(newInfo 'sid-1' (Get-Date)) }
+        Mock getSessionModel { if ($info.sid -eq 'sid-1' -and $harness -eq 'claude') { 'Opus' } }
+        $script:pickerItems = $null
+        Mock pickFromList { $script:pickerItems = $items; return $null }
+
+        openProject $db $entry @()
+
+        $script:pickerItems[1].harness | Should -Be 'claude'
+        $script:pickerItems[1].model   | Should -Be 'Opus'
+    }
+
+    It "a session row with its settings changed continues in a fresh session, with those settings" {
+        $plan  = newPlan 'session-changed' 'ready-to-implement'
         $entry = newEntry $plan @("sid-1")
         $db    = newDb $entry
         Mock getSessionInfos { @(newInfo 'sid-1' (Get-Date)) }
         Mock tryInvokeAgentModelList { @{ claude = @{ large = @{ displayName = 'Opus'; model = 'Opus'; relativeCost = 5 } } } }
-        $script:pickerItems = $null
-        Mock pickFromList { $script:pickerItems = $items; return 0 }
+        Mock pickFromList { $items[1].widget.modelIndex = 0; return 1 }   # the session row, its model changed to Opus
 
         openProject $db $entry @()
 
-        $script:pickerItems[0].kind                     | Should -Be 'session'
-        $script:pickerItems[0].ContainsKey('modelList') | Should -BeFalse
+        $script:launched.rest | Should -Not -Contain '--resume'
+        $script:launched.rest | Should -Contain '-ContinuedFrom:"sid-1"'
+        $i = [array]::IndexOf([object[]]$script:launched.rest, '--model')
+        $script:launched.rest[$i + 1] | Should -Be 'Opus'
     }
 
-    It "harness with no model list: fresh row has no model field and no --model arg" {
-        $plan  = newPlan 'model-none' 'ready-to-implement'
-        $entry = newEntry $plan
+    It "a session row's harness change launches the continuation in that harness" {
+        $plan  = newPlan 'session-harness' 'ready-to-implement'
+        $entry = newEntry $plan @("sid-1") 'claude'
         $db    = newDb $entry
-        $script:pickerItems = $null
-        Mock pickFromList { $script:pickerItems = $items; return 0 }
+        Mock getSessionInfos { @(newInfo 'sid-1' (Get-Date)) }
+        Mock pickFromList { setLaunchWidgetHarness $items[1].widget 'customtool'; return 1 }
 
         openProject $db $entry @()
 
-        $script:pickerItems[0].ContainsKey('modelList') | Should -BeFalse
-        $script:launched.rest     | Should -Contain "Please do the next step in $plan"
+        $script:launched.harness | Should -Be 'customtool'
+        $script:launched.rest    | Should -Contain '-ContinuedFrom:"sid-1"'
+        $entry.harness           | Should -Be 'claude'
     }
 
-    It "fresh row phase label names what Enter will launch" {
-        $plan  = newPlan 'phase-default' 'ready-to-implement'
-        $entry = newEntry $plan
-        $db    = newDb $entry
-        $script:pickerItems = $null
-        Mock pickFromList { $script:pickerItems = $items; return 0 }
-
-        openProject $db $entry @()
-
-        $script:pickerItems[0].phaseLabel | Should -Be 'implement · tick-tock'
-    }
-
-    It "the phase label names the declared workflow, with the next-step pointer in its own field" {
+    It "the fresh row's label names the phase, and the next-step pointer" {
         $plan = "$script:plansRoot/phase-full.md"
         Set-Content $plan @("---", "current-unit:", "  first: `"Step 1: first`"", "  state: ready-to-implement",
                             "workflow: branch-review", "---", "# phase-full", "", "## Step 1: first")
         $entry = newEntry $plan
         $db    = newDb $entry
         $script:pickerItems = $null
-        Mock pickFromList { $script:pickerItems = $items; return 0 }
+        Mock pickFromList { $script:pickerItems = $items; return $null }
 
         openProject $db $entry @()
 
-        $script:pickerItems[0].phaseLabel | Should -Be 'implement · branch-review'
-        $script:pickerItems[0].nextStep   | Should -Be 'Step 1: first'
+        $script:pickerItems[0].phase    | Should -Be 'implement'
+        $script:pickerItems[0].nextStep | Should -Be 'Step 1: first'
+    }
+
+    It "a workflow changed in the picker reaches the launch prompt" {
+        $plan  = newPlan 'widget-workflow' 'ready-to-refine'   # tick-tock
+        $entry = newEntry $plan
+        $db    = newDb $entry
+        Mock pickFromList { handleLaunchRowKey $items[0] ([pscustomobject]@{Key = 'W'}); return 0 }   # → step-review
+
+        openProject $db $entry @()
+
+        $script:launched.rest | Should -Contain "Please refine (if needed) and implement the next step in $plan"
     }
 
     It "a skeleton with no steps: the plan intent, because there is no next step to refine" {
@@ -2143,7 +2338,7 @@ Describe "openProject" {
         $entry = newEntry $plan @("sid-1")
         $db    = newDb $entry
         Mock getSessionInfos { @(newInfo 'sid-1' (Get-Date)) }
-        Mock pickFromList { return 0 }   # the session row
+        Mock pickFromList { return 1 }   # the session row
 
         openProject $db $entry @() 'P'
 
@@ -2234,6 +2429,89 @@ Describe "openProject" {
         openProject $db $entry @()
 
         $script:reportCleared | Should -BeTrue
+    }
+    It "C on a session row: a fresh launch that continues it, with the session's own model" {
+        $plan  = newPlan 'continue' 'ready-to-implement'
+        $entry = newEntry $plan @("sid-1")
+        $db    = newDb $entry
+        $info  = newInfo 'sid-1' (Get-Date)
+        $info | Add-Member path 'C:/logs/sid-1.jsonl'
+        Mock getSessionInfos { @($info) }
+        Mock getSessionModel { 'Opus' }
+        Mock tryInvokeAgentModelList { @{ claude = @{ large = @{ displayName = 'Opus'; model = 'Opus'; relativeCost = 5 } } } }
+        Mock pickFromList { $items[1].continue = $true; return 1 }
+
+        $result = openProject $db $entry @()
+
+        $result               | Should -BeTrue
+        $script:launched.planFile | Should -Be $plan
+        $script:launched.rest | Should -Not -Contain '--resume'
+        $script:launched.rest | Should -Contain '-ContinuedFrom:"sid-1"'
+        $script:launched.rest | Should -Contain (getContinuePrompt 'sid-1' $plan 'C:/logs/sid-1.jsonl')
+        $i = [array]::IndexOf([object[]]$script:launched.rest, '--model')
+        $script:launched.rest[$i + 1] | Should -Be 'Opus'
+        $j = [array]::IndexOf([object[]]$script:launched.rest, '--session-id')
+        $newSid = $script:launched.rest[$j + 1]
+        $newSid               | Should -Not -Be 'sid-1'
+        @($entry.sessionIds)  | Should -Be @('sid-1', $newSid)
+        $entry.launches       | Should -Be 1
+        $entry.cwd            | Should -Be (normalizePath $PWD.Path)
+    }
+
+    It "C on a branch-review plan: a single launch, never the unattended run" {
+        $plan = "$script:plansRoot/continue-br.md"
+        Set-Content $plan @('---', 'current-unit:', '  first: "Step 1: first"', '  state: ready-to-implement',
+                             'workflow: branch-review', 'automatable: *', '---', '# continue-br', '', '## Step 1: first')
+        $entry = newEntry $plan @("sid-1")
+        $db    = newDb $entry
+        Mock getSessionInfos { @(newInfo 'sid-1' (Get-Date)) }
+        Mock getHarnessDescriptor { @{ name = 'claude'; headlessFlag = '--x' } }
+        Mock runBranchReviewRun { }
+        Mock pickFromList { $items[1].continue = $true; return 1 }
+
+        openProject $db $entry @()
+
+        Should -Invoke runBranchReviewRun -Times 0
+        $script:launched.rest | Should -Contain '-ContinuedFrom:"sid-1"'
+    }
+
+    It "through the real picker: a model changed on a session row, after moving away and back, reaches the continuation" {
+        $plan  = newPlan 'continue-keys' 'ready-to-implement'
+        $entry = newEntry $plan @("sid-1")
+        $db    = newDb $entry
+        Mock getSessionInfos { @(newInfo 'sid-1' (Get-Date)) }   # no log path: the session's own model is unknown
+        Mock tryInvokeAgentModelList { @{ claude = @{ large = @{ displayName = 'Opus'; model = 'Opus'; relativeCost = 5 } } } }
+        Mock getConsoleWidth { 200 }
+        $realPicker = ${function:pickFromList}   # the real picker, under BeforeEach's mock
+        Mock pickFromList { & $realPicker @PesterBoundParameters }
+        $keys = [System.Collections.Generic.Queue[object]]::new()
+        # Starts on the session row (second). Down wraps to the fresh row (first); change its model, then Up (which resets
+        # the widget to the session's own), change it there, and Enter.
+        foreach ($k in 'DownArrow', 'RightArrow', 'UpArrow', 'RightArrow', 'Enter') { $keys.Enqueue([pscustomobject]@{Key = $k}) }
+        Mock readListKey { $keys.Dequeue() }
+
+        openProject $db $entry @()
+
+        $script:launched.rest | Should -Contain '-ContinuedFrom:"sid-1"'
+        $i = [array]::IndexOf([object[]]$script:launched.rest, '--model')
+        $i                            | Should -BeGreaterOrEqual 0
+        $script:launched.rest[$i + 1] | Should -Be 'Opus'
+    }
+
+    It "Enter on a session row with its own settings resumes it, with no --model" {
+        $plan  = newPlan 'resume-own' 'ready-to-implement'
+        $entry = newEntry $plan @("sid-1")
+        $db    = newDb $entry
+        Mock getSessionInfos { @(newInfo 'sid-1' (Get-Date)) }
+        Mock getSessionModel { 'Opus' }
+        Mock tryInvokeAgentModelList { @{ claude = @{ large = @{ displayName = 'Opus'; model = 'Opus'; relativeCost = 5 } } } }
+        Mock pickFromList { return 1 }   # the session row
+
+        openProject $db $entry @()
+
+        $script:launched.rest | Should -Contain '--resume'
+        $script:launched.rest | Should -Not -Contain '--model'
+        $script:launched.rest | Should -Not -Contain '-ContinuedFrom:"sid-1"'
     }
 }
 
@@ -2388,33 +2666,6 @@ Describe "getStepsClosedByRun" {
 
     It "ignores a step that was re-added (not a close)" {
         @(getStepsClosedByRun @('Step 1: a','Step 2: b') @('Step 2: b','Step 1: a')) | Should -Be @()
-    }
-}
-
-Describe "getSessionFinalText" {
-    BeforeAll {
-        $script:logRoot = ((New-Item -ItemType Directory "TestDrive:\session-logs").FullName -replace '\\', '/').TrimEnd('/')
-    }
-
-    It "returns the last assistant_text content" {
-        $p = "$script:logRoot/a.jsonl"
-        Set-Content $p (@(
-            '{"type":"user_message","content":"hi"}',
-            '{"type":"assistant_text","content":"first"}',
-            '{"type":"assistant_thinking","content":"..."}',
-            '{"type":"assistant_text","content":"done"}'
-        ))
-        getSessionFinalText $p | Should -Be 'done'
-    }
-
-    It "returns null when there is no log file" {
-        getSessionFinalText "$script:logRoot/nope.jsonl" | Should -BeNullOrEmpty
-    }
-
-    It "returns null for a log with no assistant_text" {
-        $p = "$script:logRoot/none.jsonl"
-        Set-Content $p (@( '{"type":"user_message","content":"hi"}' ))
-        getSessionFinalText $p | Should -BeNullOrEmpty
     }
 }
 
@@ -2752,24 +3003,17 @@ Describe "runBranchReviewRun" {
         @($entry.sessionIds) | Should -HaveCount 1
     }
 
-    It "records the session's final text in the report, read from the harness's session log" {
-        $logDir = ((New-Item -ItemType Directory "TestDrive:\run-sessions").FullName -replace '\\', '/').TrimEnd('/')
-        Mock getHarnessDescriptor { @{ name = 'myharness'; headlessFlag = '--headless'; sessionsDir = $logDir } }
+    It "records the last session's closing text in the report, read through the harness's session adapter" {
+        Mock getHarnessDescriptor { @{ name = 'myharness'; headlessFlag = '--headless'
+                                       sessionInfo = { param($sid) [pscustomobject]@{ sid = $sid; lastActive = (Get-Date); accomplished = "closing text of $sid" } } } }
         $plan  = newRunPlan 'finaltext' @('Step 1: a')
         $entry = newRunEntry $plan
         $db    = [System.Collections.Generic.List[object]]::new(); $db.Add($entry)
-        Mock launchCl {
-            # the headless session's log ends on its closing assistant_text
-            Set-Content "$logDir/$($entry.sessionIds[-1]).jsonl" (
-                @('{"type":"user_message","content":"do the step"}',
-                  '{"type":"assistant_text","content":"the step hit a rate limit; stopping"}'))
-            Remove-Item -LiteralPath $planFile
-            return 0
-        }
+        Mock launchCl { Remove-Item -LiteralPath $planFile; return 0 }
 
         runBranchReviewRun $db $entry @()
 
-        $script:capturedReport.sessionFinalText | Should -Be 'the step hit a rate limit; stopping'
+        $script:capturedReport.sessionFinalText | Should -Be "closing text of $($entry.sessionIds[-1])"
     }
 
     It "stops on a non-zero exit and reports the code" {
@@ -2969,7 +3213,7 @@ Describe "getShortId" {
 Describe "buildLaunchRowLabel" {
     BeforeAll {
         function newFreshLabelRow {
-            return @{ kind = 'fresh'; harness = 'claude'; phaseLabel = 'refine · tick-tock'; nextStep = 'Step 1: x' }
+            return @{ kind = 'fresh'; phase = 'refine'; nextStep = 'Step 1: x' }
         }
     }
 
@@ -3005,56 +3249,15 @@ Describe "buildLaunchRowLabel" {
         $label | Should -Not -Match "`n"
     }
 
-    It "a fresh row with no model list names the phase, the harness and the next step" {
-        $label = buildLaunchRowLabel (newFreshLabelRow)
-
-        $label | Should -Match ([regex]::Escape('refine · tick-tock'))
-        $label | Should -Match 'claude'
-        $label | Should -Match ([regex]::Escape('Step 1: x'))
+    It "a fresh row names the phase and the next step; harness and model are the widget's" {
+        buildLaunchRowLabel (newFreshLabelRow) | Should -Be '(start fresh session)   refine   Step 1: x'
     }
 
     It "a fresh row with no next step omits it, leaving no trailing separator" {
         $row = newFreshLabelRow
         $row.nextStep = ''
 
-        buildLaunchRowLabel $row | Should -Be '(start fresh session)   refine · tick-tock   claude'
-    }
-
-    It "a fresh row puts the step title last, so a long one crowds out nothing but itself" {
-        $row = newFreshLabelRow
-        $row.nextStep   = 'Step 14: a step title long enough to fill the line on its own'
-        $row.modelList  = @([pscustomobject]@{ displayName = 'Opus'; model = 'Opus'; relativeCost = 5 })
-        $row.modelIndex = 0
-
-        $label = buildLaunchRowLabel $row
-
-        # The model field is what the ←/→ keys act on, so it has to survive truncation at the width
-        # of the terminal: everything of fixed length comes before the one unbounded field.
-        $label.IndexOf('Opus') | Should -BeLessThan $label.IndexOf('Step 14')
-        $label | Should -BeLike '*Step 14: a step title long enough to fill the line on its own'
-    }
-
-    It "a fresh row with a chosen model names it and its relative cost" {
-        $row = newFreshLabelRow
-        $row.modelList  = @([pscustomobject]@{ displayName = 'Opus'; model = 'Opus'; relativeCost = 5 })
-        $row.modelIndex = 0
-
-        $label = buildLaunchRowLabel $row
-
-        $label | Should -Match ([regex]::Escape('refine · tick-tock'))
-        $label | Should -Match 'Opus'
-        $label | Should -Match 'cost x5'
-    }
-
-    It "a fresh row on <default> names it without a cost, since there is no model to price" {
-        $row = newFreshLabelRow
-        $row.modelList  = @([pscustomobject]@{ displayName = '<default>'; model = $null; relativeCost = $null })
-        $row.modelIndex = 0
-
-        $label = buildLaunchRowLabel $row
-
-        $label | Should -Match '<default>'
-        $label | Should -Not -Match 'cost'
+        buildLaunchRowLabel $row | Should -Be '(start fresh session)   refine'
     }
 }
 
@@ -3074,6 +3277,24 @@ Describe "endsRunAtPhaseBoundary" {
     ) {
         param($Workflow)
         endsRunAtPhaseBoundary $Workflow | Should -BeFalse
+    }
+}
+
+Describe "getContinuePrompt" {
+    It "names the predecessor, its log and the plan, and asks to carry on its work" {
+        $prompt = getContinuePrompt '0123abcd-4567-89ef-0123-456789abcdef' 'C:/plans/myplan.md' 'C:/logs/0123abcd.jsonl'
+
+        $prompt | Should -BeLike '*session 0123abcd-4567-89ef-0123-456789abcdef*'
+        $prompt | Should -BeLike '*C:/plans/myplan.md*'
+        $prompt | Should -BeLike '*C:/logs/0123abcd.jsonl*'
+        $prompt | Should -BeLike '*continue*'
+    }
+
+    It "leaves the log out when its path is unknown" {
+        $prompt = getContinuePrompt 'sid-1' 'C:/plans/myplan.md' ''
+
+        $prompt | Should -Not -BeLike '*log*'
+        $prompt | Should -BeLike '*session sid-1*'
     }
 }
 
@@ -3311,191 +3532,60 @@ Describe "defaultsToFreshPicker" {
 }
 
 Describe "getSessionInfos" {
-    BeforeAll {
-        # The harness selection is per-machine de config; pin it so these tests don't depend on 'claude' being selected here.
-        Mock Get-AgentHarnessContributions { harnessLayers @('claude') }
-        $script:projRoot = ((New-Item -ItemType Directory "TestDrive:\cc-projects").FullName -replace '\\', '/').TrimEnd('/')
-        $null = New-Item -ItemType Directory "$script:projRoot/proj-a"
-        $null = New-Item -ItemType Directory "$script:projRoot/proj-b"
-        Set-Content "$script:projRoot/proj-a/sid-old.jsonl" '{}'
-        Set-Content "$script:projRoot/proj-a/sid-new.jsonl" '{}'
-        Set-Content "$script:projRoot/proj-a/sid-longfp.jsonl" '{}'
-        Set-Content "$script:projRoot/proj-b/sid-other.jsonl" '{}'
-        (Get-Item "$script:projRoot/proj-a/sid-old.jsonl").LastWriteTime    = Get-Date '2026-01-01'
-        (Get-Item "$script:projRoot/proj-a/sid-new.jsonl").LastWriteTime    = Get-Date '2026-06-01'
-        (Get-Item "$script:projRoot/proj-a/sid-longfp.jsonl").LastWriteTime = Get-Date '2025-12-01'
-        (Get-Item "$script:projRoot/proj-b/sid-other.jsonl").LastWriteTime  = Get-Date '2026-03-01'
-        @{version = 1; entries = @(
-            @{sessionId = 'sid-new'; summary = 'Newest session'; firstPrompt = 'fp-new'}
-            @{sessionId = 'sid-old'; firstPrompt = 'old first prompt'}
-            @{sessionId = 'sid-longfp'; firstPrompt = ('x' * 100)}
-        )} | ConvertTo-Json -Depth 5 | Set-Content "$script:projRoot/proj-a/sessions-index.json"
+    BeforeEach {
+        # The harness's own adapter (its registry entry's sessionInfo) knows its log store; here, three sessions
+        # have logs and the rest don't.
+        $script:asked = [System.Collections.Generic.List[string]]::new()
+        Mock getHarnessDescriptor { @{ name = 'mytool'; sessionInfo = {
+            param($sid)
+            $script:asked.Add($sid)
+            $when = @{ 'sid-old' = '2026-01-01'; 'sid-new' = '2026-06-01'; 'sid-mid' = '2026-03-01' }[$sid]
+            if ($when) { [pscustomobject]@{ sid = $sid; lastActive = (Get-Date $when); summary = "s $sid" } }
+        } } }
     }
 
-    It "sorts most-recent-first by jsonl mtime, across project dirs" {
-        $infos = @(getSessionInfos @('sid-old', 'sid-other', 'sid-new') $script:projRoot)
+    It "asks the harness's adapter for each session, most recently active first" {
+        $infos = @(getSessionInfos @('sid-old', 'sid-mid', 'sid-new') 'mytool')
 
-        @($infos.sid) | Should -Be @('sid-new', 'sid-other', 'sid-old')
+        @($infos.sid)   | Should -Be @('sid-new', 'sid-mid', 'sid-old')
+        @($script:asked) | Should -Be @('sid-old', 'sid-mid', 'sid-new')
     }
 
-    It "excludes sids with no jsonl anywhere" {
-        $infos = @(getSessionInfos @('sid-new', 'sid-missing') $script:projRoot)
-
-        @($infos.sid) | Should -Be @('sid-new')
+    It "leaves out the sessions the adapter finds no log for" {
+        @((getSessionInfos @('sid-new', 'sid-missing') 'mytool').sid) | Should -Be @('sid-new')
     }
 
-    It "returns empty for an empty sid list" {
-        @(getSessionInfos @() $script:projRoot) | Should -HaveCount 0
+    It "skips empty ids, and returns empty for an empty list" {
+        @(getSessionInfos @('', $null) 'mytool') | Should -HaveCount 0
+        $script:asked.Count | Should -Be 0
     }
 
-    It "uses the index summary when present" {
-        $infos = @(getSessionInfos @('sid-new') $script:projRoot)
+    It "returns empty for a harness with no adapter, or no registered descriptor" {
+        Mock getHarnessDescriptor { @{ name = 'storeless' } }
+        @(getSessionInfos @('sid-new') 'storeless') | Should -HaveCount 0
 
-        $infos[0].summary | Should -Be 'Newest session'
-    }
-
-    It "falls back to firstPrompt when the index entry has no summary" {
-        $infos = @(getSessionInfos @('sid-old') $script:projRoot)
-
-        $infos[0].summary | Should -Be 'old first prompt'
-    }
-
-    It "truncates a long firstPrompt to 60 chars" {
-        $infos = @(getSessionInfos @('sid-longfp') $script:projRoot)
-
-        $infos[0].summary.Length | Should -Be 60
-        $infos[0].summary        | Should -Match '\.\.\.$'
-    }
-
-    It "falls back to the sid when the project dir has no index" {
-        $infos = @(getSessionInfos @('sid-other') $script:projRoot)
-
-        $infos[0].summary | Should -Be 'sid-other'
-    }
-
-    It "exposes the jsonl mtime as lastActive" {
-        $infos = @(getSessionInfos @('sid-new') $script:projRoot)
-
-        $infos[0].lastActive | Should -Be (Get-Date '2026-06-01')
+        Mock getHarnessDescriptor { $null }
+        @(getSessionInfos @('sid-new') 'unknownharness') | Should -HaveCount 0
     }
 }
 
-Describe "getSessionInfos (custom harness)" {
-    BeforeAll {
-        $script:customSessionsDir = ((New-Item -ItemType Directory "TestDrive:\customtool-sessions").FullName -replace '\\', '/').TrimEnd('/')
+Describe "getSessionModel" {
+    It "asks the harness's adapter, with the session's log path" {
+        Mock getHarnessDescriptor { @{ name = 'mytool'; sessionModel = { param($path) "model of $path" } } }
 
-        function writeFlatLog([string] $sid, [string[]] $lines) {
-            Set-Content "$script:customSessionsDir/$sid.jsonl" $lines
-        }
-
-        writeFlatLog 'sid-a' @(
-            (@{ts = '2026-06-01T06:00:00'; type = 'system_prompt'; content = 'sys'} | ConvertTo-Json -Compress)
-            (@{type = 'user_message'; content = 'What does this function do?'} | ConvertTo-Json -Compress)
-            (@{type = 'assistant_text'; content = 'I traced the bug to the null check.'} | ConvertTo-Json -Compress)
-        )
-        (Get-Item "$script:customSessionsDir/sid-a.jsonl").LastWriteTime = Get-Date '2026-06-01'
-
-        writeFlatLog 'sid-b' @(
-            (@{ts = '2026-01-01T06:00:00'; type = 'system_prompt'; content = 'sys'} | ConvertTo-Json -Compress)
-        )
-        (Get-Item "$script:customSessionsDir/sid-b.jsonl").LastWriteTime = Get-Date '2026-01-01'
-
-        writeFlatLog 'sid-longmsg' @(
-            (@{ts = '2026-03-01T06:00:00'; type = 'user_message'; content = ('x' * 100)} | ConvertTo-Json -Compress)
-        )
-
-        # A log whose events carry no `ts` — exercises the startedAt $null path.
-        writeFlatLog 'sid-nots' @(
-            (@{type = 'user_message'; content = 'no timestamp here'} | ConvertTo-Json -Compress)
-        )
-        (Get-Item "$script:customSessionsDir/sid-nots.jsonl").LastWriteTime = Get-Date '2026-02-01'
+        getSessionModel 'mytool' ([pscustomobject]@{ sid = 'x'; path = 'C:/logs/x.jsonl' }) | Should -Be 'model of C:/logs/x.jsonl'
     }
 
-    BeforeEach {
-        Mock getHarnessDescriptor { @{ name = 'customtool'; sessionsDir = $script:customSessionsDir } }
+    It "is unknown for a session with no log path" {
+        Mock getHarnessDescriptor { @{ name = 'mytool'; sessionModel = { param($path) 'should not be asked' } } }
+
+        getSessionModel 'mytool' ([pscustomobject]@{ sid = 'x' }) | Should -BeNullOrEmpty
     }
 
-    It "sorts most-recent-first by jsonl mtime" {
-        $infos = @(getSessionInfos @('sid-b', 'sid-a') 'unused' 'customtool')
+    It "is unknown for a harness with no adapter" {
+        Mock getHarnessDescriptor { @{ name = 'storeless' } }
 
-        @($infos.sid) | Should -Be @('sid-a', 'sid-b')
-    }
-
-    It "excludes sids with no jsonl file" {
-        $infos = @(getSessionInfos @('sid-a', 'sid-missing') 'unused' 'customtool')
-
-        @($infos.sid) | Should -Be @('sid-a')
-    }
-
-    It "doesn't record an error for a missing jsonl file (expected, not exceptional)" {
-        $Error.Clear()
-
-        $null = getSessionInfos @('sid-missing') 'unused' 'customtool'
-
-        $Error.Count | Should -Be 0
-    }
-
-    It "uses the first user_message event's content as the summary" {
-        $infos = @(getSessionInfos @('sid-a') 'unused' 'customtool')
-
-        $infos[0].summary | Should -Be 'What does this function do?'
-    }
-
-    It "falls back to the sid when the log has no user_message event" {
-        $infos = @(getSessionInfos @('sid-b') 'unused' 'customtool')
-
-        $infos[0].summary | Should -Be 'sid-b'
-    }
-
-    It "truncates a long user_message to 60 chars" {
-        $infos = @(getSessionInfos @('sid-longmsg') 'unused' 'customtool')
-
-        $infos[0].summary.Length | Should -Be 60
-        $infos[0].summary        | Should -Match '\.\.\.$'
-    }
-
-    It "exposes the first event's ts as startedAt" {
-        $infos = @(getSessionInfos @('sid-a') 'unused' 'customtool')
-
-        $infos[0].startedAt | Should -Be (Get-Date '2026-06-01 06:00')
-    }
-
-    It "leaves startedAt empty when the log has no timestamped event" {
-        $infos = @(getSessionInfos @('sid-nots') 'unused' 'customtool')
-
-        $infos[0].startedAt | Should -BeNullOrEmpty
-    }
-
-    It "exposes the last assistant_text as accomplished" {
-        $infos = @(getSessionInfos @('sid-a') 'unused' 'customtool')
-
-        $infos[0].accomplished | Should -Be 'I traced the bug to the null check.'
-    }
-
-    It "leaves accomplished empty when the log has no assistant_text" {
-        $infos = @(getSessionInfos @('sid-b') 'unused' 'customtool')
-
-        $infos[0].accomplished | Should -BeNullOrEmpty
-    }
-
-    It "returns the last assistant_text even when the log is longer than the 100-line window" {
-        # A >100-line log: the early assistant_text sits outside the trailing window, so only the
-        # closing one is in range. Pins the windowing (the last 100 lines, not the first 100) that the
-        # accomplishment reader must preserve.
-        $lines = 1..200 | ForEach-Object {
-            if ($_ -eq 1)      { (@{type = 'assistant_text'; content = 'early'} | ConvertTo-Json -Compress) }
-            elseif ($_ -eq 200) { (@{type = 'assistant_text'; content = 'closing'} | ConvertTo-Json -Compress) }
-            else               { (@{type = 'tool_call'; content = ('pad' + $_)} | ConvertTo-Json -Compress) }
-        }
-        writeFlatLog 'sid-window' $lines
-        $item = Get-Item "$script:customSessionsDir/sid-window.jsonl"
-
-        getFlatSessionAccomplishment $item | Should -Be 'closing'
-    }
-    It "returns empty when the harness has no registered descriptor" {
-        Mock getHarnessDescriptor { $null }
-
-        @(getSessionInfos @('sid-a') 'unused' 'unknownharness') | Should -HaveCount 0
+        getSessionModel 'storeless' ([pscustomobject]@{ sid = 'x'; path = 'C:/logs/x.jsonl' }) | Should -BeNullOrEmpty
     }
 }
 
