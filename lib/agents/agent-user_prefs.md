@@ -241,6 +241,9 @@ When we create a plan together to coordinate iterative work, with no audience be
 intended to be discarded after the work is done, that plan doc is not a deliverable. Don't polish
 it as a permanent artifact. The corresponding `_done.md` may be kept for reference.
 
+When I ask to link an existing document as an artifact, link the live original (e.g. a filesystem link),
+rather than making a snapshot.
+
 If a plan is intended for an audience beyond us (review, sharing, publication), it's a deliverable
 — treat it accordingly. If which flavor isn't clear from context, ask.
 
@@ -261,7 +264,11 @@ no reference to what it used to be or what an earlier pass assumed.
 Dates of evidence-gathering are OK ("as of 2026-05-28, no internal readers exist") — those mark
 data freshness, not a decision reversal.
 
-### Reading repo source — don't trust a stale clone
+### Reading repository source
+
+When entering an unfamiliar repository or feature area (implementation, review, testing, or explanation),
+start with its maintained navigation and relevant guidance (feature/host maps, README, AGENTS.md).
+Follow that routing to source and tests; use ad-hoc searches to fill gaps.
 
 When I need a repo's code and a local clone may be stale, don't reason off the old code. First, check
 the tree is clean and on the main branch and if so, `git pull` (that case is non-disruptive to me).
