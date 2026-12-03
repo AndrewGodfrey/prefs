@@ -6,9 +6,6 @@
                 root   = $PSScriptRoot
                 trustAgentInstructions = $true
                 test   = "$home/prat/lib/Test-PratLayer.ps1"
-                subprojects = @{
-                    sessionRecord = @{ path = "lib/agents/sessionRecord" }
-                }
                 deploy = {
                     param($project, [hashtable]$CommandParameters = @{})
                     $force = [bool]($CommandParameters['Force'])

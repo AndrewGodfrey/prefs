@@ -14,7 +14,7 @@
                 description = "~/prefs/ reference (prefs layer — not available in standalone prat)"
             },
             @{
-                pattern     = "Get-SessionPlanFile|CL_LAUNCH_CWD|Launch-Plan"
+                pattern     = "Launch-Plan"
                 description = "prefs-layer identifier (not available in standalone prat)"
             }
         )

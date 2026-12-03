@@ -1,21 +1,23 @@
 BeforeAll {
     $scriptToTest = $PSCommandPath.Replace('.Tests.ps1', '.ps1')
-    . "$PSScriptRoot/../agents/sessionWorkstream.ps1"
-    function sessionRecordEntries($result) { @($result | Where-Object { $_.path -eq (Get-SessionWorkstreamDir) }) }
+    . "$home/prat/lib/agents/sessionWorkstream.ps1"
+    $script:legacyRecordDir = [IO.Path]::GetFullPath("$PSScriptRoot/../../auto/sessionWorkstreams")
+    function entriesFor($result, $path) { @($result | Where-Object { $_.path -eq $path }) }
 }
 
 Describe "Get-ManagedDirectories_prefs" {
-    It "sweeps the session records at 30 days by default" {
-        $entries = @(sessionRecordEntries (& $scriptToTest))
+    It "sweeps the session records and prefs's legacy record dir at 30 days by default" {
+        $result = & $scriptToTest
 
-        $entries | Should -HaveCount 1
-        $entries[0].days | Should -Be 30
+        @(entriesFor $result (Get-SessionWorkstreamDir)).days | Should -Be @(30)
+        @(entriesFor $result $legacyRecordDir).days | Should -Be @(30)
     }
 
-    It "sweeps the session records at -SessionRetentionDays" {
-        $entries = @(sessionRecordEntries (& $scriptToTest -SessionRetentionDays 77))
+    It "sweeps both at -SessionRetentionDays" {
+        $result = & $scriptToTest -SessionRetentionDays 77
 
-        $entries[0].days | Should -Be 77
+        @(entriesFor $result (Get-SessionWorkstreamDir)).days | Should -Be @(77)
+        @(entriesFor $result $legacyRecordDir).days | Should -Be @(77)
     }
 
     It "includes prat's entries" {

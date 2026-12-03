@@ -5,7 +5,8 @@ param(
     [int] $SessionRetentionDays = 30
 )
 
-. $home\prat\lib\schtasks\Get-ManagedDirectories_prat.ps1 -AddRecommendedDirectories -UserName $UserName
+. $home\prat\lib\schtasks\Get-ManagedDirectories_prat.ps1 -AddRecommendedDirectories -UserName $UserName -SessionRetentionDays $SessionRetentionDays
 
-. "$PSScriptRoot/../agents/sessionWorkstream.ps1"
-@{ path = Get-SessionWorkstreamDir; days = $SessionRetentionDays }
+# Where session records lived before they moved to prat's auto dir; prat's sessionRecord.py reads it as a fallback
+# (its LEGACY_DIRS). Swept so it empties as that fallback runs out, and can go with it.
+@{ path = [IO.Path]::GetFullPath("$PSScriptRoot/../../auto/sessionWorkstreams"); days = $SessionRetentionDays }

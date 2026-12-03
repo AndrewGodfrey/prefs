@@ -6,10 +6,10 @@ BeforeAll {
     Import-Module "$home/prat/lib/PratBase/PratBase.psd1" -Force
     . "$PSScriptRoot/Launch-Plan.ps1"
 
-    # The harness layers with prefs's real built-ins, and a stand-in for de's (per-machine) selection.
+    # The harness layers with prat's real built-ins, and a stand-in for de's (per-machine) selection.
     # For `Mock Get-AgentHarnessContributions`.
     function harnessLayers([string[]] $selected, [hashtable] $harnesses = @{}) {
-        @((& "$PSScriptRoot/../lib/agents/harnesses_prefs.ps1"), @{ selected = $selected; harnesses = $harnesses })
+        @((& "$home/prat/lib/agents/harnesses_prat.ps1"), @{ selected = $selected; harnesses = $harnesses })
     }
 }
 
@@ -4015,7 +4015,7 @@ Describe "getHarnessPickerOptions" {
         (getHarnessPickerOptions)['C'] | Should -Be 'claude'
     }
 
-    It "excludes an unselected built-in even though prefs knows its properties" {
+    It "excludes an unselected built-in even though prat knows its properties" {
         Mock Get-AgentHarnessContributions { harnessLayers @('claude') }
 
         (getHarnessPickerOptions).Contains('3') | Should -BeFalse

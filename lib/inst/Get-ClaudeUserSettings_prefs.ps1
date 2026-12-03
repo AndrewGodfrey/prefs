@@ -12,7 +12,7 @@ return @{
     additionalDirectories = @("$home_fwd/prat", "$home_fwd/prefs")
     statusLine         = @{
         type    = "command"
-        command = 'pwsh -c ''& "$home\prefs\lib\agents\agent-statusline.ps1"'''
+        command = 'pwsh -c ''& "$home\prat\lib\agents\agent-statusline.ps1"'''
     }
     permissions        = @{
         allow = @(
@@ -22,14 +22,14 @@ return @{
             "WebFetch(domain:www.anthropic.com)"
         )
     }
-    # On-FileEdited fixes line endings and feeds markdown width findings back to the agent.
-    # It lives here rather than in prat so the base layer doesn't impose the policy; the trailing
+    # On-FileEdited (prat's) fixes line endings and feeds markdown width findings back to the agent.
+    # Registering it is the policy, so it's registered here rather than in prat; the trailing
     # `exit $LASTEXITCODE` propagates exit 2, the only code CC feeds stderr back to the agent on.
     hooks = @{
         PostToolUse = @(
             @{
                 matcher = "Edit|Write"
-                hooks   = @(@{type = "command"; command = 'pwsh -c ''& "$home/prefs/lib/agents/On-FileEdited.ps1"; exit $LASTEXITCODE'''})
+                hooks   = @(@{type = "command"; command = 'pwsh -c ''& "$home/prat/lib/agents/On-FileEdited.ps1"; exit $LASTEXITCODE'''})
             }
         )
     }

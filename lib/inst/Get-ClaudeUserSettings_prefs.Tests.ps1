@@ -13,4 +13,18 @@ Describe "Get-ClaudeUserSettings_prefs" {
         # the script's exit code to 1.
         $command | Should -BeLike "*exit `$LASTEXITCODE*"
     }
+    # The commands name their scripts by path, expanded only when Claude Code runs them, so a moved script would
+    # otherwise fail silently: no status line, no hook.
+    It "registers scripts that exist: <name>" -ForEach @(
+        @{ name = 'the status line'; command = { param($s) $s.statusLine.command } }
+        @{ name = 'the PostToolUse hook'; command = { param($s) $s.hooks.PostToolUse[0].hooks[0].command } }
+    ) {
+        $settings = & "$PSScriptRoot\Get-ClaudeUserSettings_prefs.ps1"
+        $text = & $command $settings
+        $m = [regex]::Match($text, '"(\$home[^"]+\.ps1)"')
+        $m.Success | Should -BeTrue
+
+        $path = $m.Groups[1].Value -replace '^\$home', $HOME
+        Test-Path -LiteralPath $path | Should -BeTrue -Because "$text names $path"
+    }
 }

@@ -250,7 +250,7 @@ relies on this: deleting the plan file is how a finished plan leaves the launche
 ## The session's plan
 
 Every launch, fresh and resume, passes the plan to `cl` as `-PlanFile` (`launchCl`). `Invoke-AgentSession.ps1`
-writes it, with the harness, into the session's record (`prefs/lib/agents/sessionRecord`), keyed by the
+writes it, with the harness, into the session's record (prat's `lib/agents/sessionRecord`), keyed by the
 `--session-id`/`--resume` id on the command line, so a later resume without pl still finds the plan. A session
 launched without one gets its plan when its agent recognizes it (`Set-SessionFocus`, from the
 `update-session-focus` skill). A session started to continue another copies that one's plan and workstream id
@@ -378,8 +378,8 @@ Deliberately deferred as of 2026-07; presence files carrying live session ids is
   unavailable and `R` can only target already-tracked plans.
 - **Harness**: each db entry carries a `harness`, defaulted via `getDefaultHarness` (the first selected
   harness) and stamped by live-process detection when it matches a session.
-- **Harness registry** (`lib/agents/agentHarnesses.ps1`): each layer may contribute a
-  `lib/agents/harnesses_<layer>.ps1`. prefs's describes claude/copilot/pi; a higher layer (de) declares
+- **Harness registry** (prat's `lib/agents/agentHarnesses.ps1`): each layer may contribute a
+  `lib/agents/harnesses_<layer>.ps1`. prat's describes claude/copilot/pi; a higher layer (de) declares
   `selected`, the harnesses it uses in order (first = default), and can describe a harness of its own
   or override a built-in's property. A harness is fully inactive in pl (not offered in the `H` menu,
   not live-scanned, not resumable) unless it's selected, even a well-known one. pi is live-detected
@@ -392,6 +392,6 @@ Deliberately deferred as of 2026-07; presence files carrying live session ids is
   adapters, scriptblocks that keep each harness's log location and format with its registry entry:
   `sessionInfo` (`{ param($sessionId) }` → the session's `sid`, `path`, `lastActive`, `summary`, and optionally
   `startedAt`/`accomplished`, or `$null` when it has no log) and `sessionModel` (`{ param($path) }` → the model it
-  last ran, as `Get-AgentModelList` names it where it can, or `$null`). prefs supplies Claude Code's
+  last ran, as `Get-AgentModelList` names it where it can, or `$null`). prat supplies Claude Code's
   (`lib/agents/claudeSessionLog.ps1`); a layer that adds a harness supplies that harness's. A harness with no
   `sessionInfo` is still launchable, just not resumable through pl.

@@ -11,7 +11,7 @@ param([switch] $NoSyncBackedWarning)
 $dbPath = "$home/prat/auto/context/db.json"
 
 . "$home/prat/lib/agents/PlanState.ps1"
-. "$PSScriptRoot/../lib/agents/agentHarnesses.ps1"
+. "$home/prat/lib/agents/agentHarnesses.ps1"
 
 # Per-launch wall-clock cap for a branch-review launch, in seconds. Bounds a single launch itself,
 # which the run's preflight budgets (50-launch, 12-hour) do not. Sized for a slow local model
@@ -1512,7 +1512,7 @@ function getResumeArgs([string] $harness, [string] $sid) {
 
 # --- Harness registry ---
 
-# Only the harnesses the layers select (agentHarnesses.ps1). One that prefs knows about but no layer
+# Only the harnesses the layers select (agentHarnesses.ps1). One that a layer describes but no layer
 # selects is fully inactive: not offered, not live-scanned, not resumable.
 function getHarnessDescriptors {
     return @(Get-AgentHarnessDescriptors)
