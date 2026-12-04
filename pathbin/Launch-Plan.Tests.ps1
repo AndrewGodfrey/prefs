@@ -132,6 +132,18 @@ Describe "saveDb / loadDb round-trip" {
         (Get-Content "TestDrive:\rt-legacy-launches.json" -Raw) | Should -Not -Match 'launches'
         (loadDb "TestDrive:\rt-legacy-launches.json")[0].planFile | Should -Be 'p.md'
     }
+    It "round-trips the remembered model; an entry without one loads as null" {
+        $entries = @(
+            [pscustomobject]@{planFile = "C:/plans/m.md"; cwd = "C:/de"; sessionIds = @(); harness = "claude"; model = "opus-x"}
+            [pscustomobject]@{planFile = "C:/plans/n.md"; cwd = "C:/de"; sessionIds = @(); harness = "claude"}
+        )
+
+        saveDb $entries "TestDrive:\rt-model.json"
+        $result = loadDb "TestDrive:\rt-model.json"
+
+        $result[0].model | Should -Be 'opus-x'
+        $result[1].model | Should -BeNullOrEmpty
+    }
 }
 
 Describe "loadLauncherDb" {
@@ -174,6 +186,9 @@ Describe "attachEntryInfo" {
 
     BeforeEach {
         Mock getSessionInfos { @() }
+        Mock Get-SessionRecord { $null }
+        Mock getSessionModel { $null }
+        Mock tryInvokeAgentModelList { $null }
     }
 
     It "attaches frontmatter state; a plan without frontmatter gets null" {
@@ -198,23 +213,33 @@ Describe "attachEntryInfo" {
         $db[0].nextStep | Should -Be 'Step 1: x'
     }
 
-    It "attaches enterKind resume when resumable sessions exist, fresh when none" {
-        Mock getSessionInfos { param($sessionIds) if (@($sessionIds).Count -gt 0) {
-            @([pscustomobject]@{sid = 'sid-1'; lastActive = Get-Date; summary = 's'})
-        } else { @() } }
+    It "attaches Enter's target: resume the one unspent session, fresh with none, pick with several" {
+        Mock getSessionInfos { param($sessionIds) @($sessionIds | Where-Object { $_ } | ForEach-Object {
+            [pscustomobject]@{sid = $_; lastActive = Get-Date; summary = 's'}
+        }) }
+        Mock Get-SessionRecord { if ($SessionId -ne 'spent') { @{ steps = @('Step 1') } } }
+        Mock getSessionModel { 'opus-x' }
         $db = @(
-            [pscustomobject]@{planFile = (newAttachPlan 'has-session' 'ready-to-implement'); cwd = "C:/de"; sessionIds = @("sid-1")}
-            [pscustomobject]@{planFile = (newAttachPlan 'no-session' 'ready-to-implement'); cwd = "C:/de"; sessionIds = @()}
+            [pscustomobject]@{planFile = (newAttachPlan 'one-unspent' 'ready-to-implement'); cwd = "C:/de"; sessionIds = @('sid-1', 'spent'); harness = 'claude'}
+            [pscustomobject]@{planFile = (newAttachPlan 'all-spent' 'ready-to-implement'); cwd = "C:/de"; sessionIds = @('spent'); harness = 'claude'}
+            [pscustomobject]@{planFile = (newAttachPlan 'no-session' 'ready-to-implement'); cwd = "C:/de"; sessionIds = @(); harness = 'claude'}
+            [pscustomobject]@{planFile = (newAttachPlan 'two-unspent' 'ready-to-implement'); cwd = "C:/de"; sessionIds = @('sid-1', 'sid-2'); harness = 'claude'}
         )
 
         attachEntryInfo $db
 
-        $db[0].enterKind | Should -Be 'resume'
-        $db[1].enterKind | Should -Be 'fresh'
+        @($db.enterKind) | Should -Be @('resume', 'fresh', 'fresh', 'pick')
+        $db[0].enterRow.kind     | Should -Be 'session'
+        $db[0].enterRow.info.sid | Should -Be 'sid-1'
+        $db[0].enterRow.model    | Should -Be 'opus-x'
+        $db[0].enterRow.widget.ownModel | Should -Be 'opus-x'   # the widget is set up on the target row
+        $db[1].enterRow.kind     | Should -Be 'fresh'
+        $db[1].enterRow.widget.harness | Should -Be 'claude'
     }
 
     It "attaches a legacy checkpointed plan's migrated state" {
-        Mock getSessionInfos { @([pscustomobject]@{sid = 'sid-1'; lastActive = Get-Date; summary = 's'}) }
+        Mock getSessionInfos { @([pscustomobject]@{sid = 'sid-1'; lastActive = (Get-Date).AddMinutes(1); summary = 's'}) }
+        Mock Get-SessionRecord { @{ steps = @('Step 1') } }
         $path = "$script:attachRoot/ckpt.md"
         Set-Content $path @("---", "current-unit:", "  first: `"Step 1: x`"", "  state: checkpointed", "---", "# ckpt", "", "## Step 1: x")
         $db = @([pscustomobject]@{planFile = $path; cwd = "C:/de"; sessionIds = @("sid-1")})
@@ -286,6 +311,7 @@ Describe "refreshIfChanged" {
 
     It "refreshes a touched entry's frontmatter, leaving an untouched entry alone" {
         Mock getSessionInfos { @() }
+        Mock tryInvokeAgentModelList { $null }
         $a = newRefreshPlan 'a'; $b = newRefreshPlan 'b'
         $null = Set-PlanState -PlanFile $a -State 'ready-to-refine'
         $null = Set-PlanState -PlanFile $b -State 'ready-to-refine'
@@ -1161,6 +1187,31 @@ Describe "launch widget" {
         $widget.modelList[$widget.modelIndex].displayName | Should -Be '<default>'
     }
 
+    It "on the fresh row: the plan's remembered model, when the harness's list has it" {
+        $widget = newWidget 'mytool'
+        $widget.entry | Add-Member model 'opus-x'
+
+        resetLaunchWidget $widget (freshRow $widget)
+
+        getLaunchWidgetModel $widget | Should -Be 'opus-x'
+    }
+
+    It "on the fresh row: <default> when the remembered model isn't in the harness's list" {
+        $widget = newWidget 'claude'
+        $widget.entry | Add-Member model 'opus-x'
+
+        resetLaunchWidget $widget (freshRow $widget)
+
+        getLaunchWidgetModel $widget | Should -BeNullOrEmpty
+        @($widget.modelList.displayName) | Should -Be @('Sonnet', '<default>')   # not appended, as a session's own is
+    }
+
+    It "an unrecognized workflow is tick-tock, as endsRunAtPhaseBoundary reads it" {
+        $widget = newWidget 'mytool' 'bogus'
+
+        $widget.workflowList[$widget.workflowIndex] | Should -Be 'tick-tock'
+    }
+
     It "on a session row: the session's own harness and model, so Enter resumes" {
         $widget = newWidget 'mytool'
 
@@ -1190,7 +1241,7 @@ Describe "launch widget" {
         (getLaunchWidgetLines $widget)[0] | Should -BeLike '*unknown*'
     }
 
-    It "changing the model on a session row turns Enter into a continuation" {
+    It "changing the model on a session row turns Enter into a hand-off" {
         $widget = newWidget 'mytool'
         $row    = sessionRow $widget 'local'
         resetLaunchWidget $widget $row
@@ -1199,7 +1250,7 @@ Describe "launch widget" {
 
         getLaunchWidgetModel $widget      | Should -Be 'opus-x'
         launchWidgetChanged $widget       | Should -BeTrue
-        (getLaunchWidgetLines $widget)[0] | Should -BeLike '*Enter: continue in a fresh session*'
+        (getLaunchWidgetLines $widget)[0] | Should -BeLike '*Enter: hand off to a new session*'
 
         handleLaunchRowKey $row ([pscustomobject]@{Key = 'LeftArrow'}) | Should -BeTrue
         launchWidgetChanged $widget | Should -BeFalse
@@ -1282,14 +1333,14 @@ Describe "launch widget" {
         (Get-PlanState -PlanFile $plan).CommitBranch | Should -Be 'myBranch'
     }
 
-    It "offers C only on a session row" {
+    It "offers N only on a session row" {
         $widget = newWidget 'mytool'
         resetLaunchWidget $widget (freshRow $widget)
-        (getLaunchWidgetLines $widget)[0] | Should -Not -BeLike '*`[C`]*'
+        (getLaunchWidgetLines $widget)[0] | Should -Not -BeLike '*`[N`]*'
         (getLaunchWidgetLines $widget)[0] | Should -BeLike '*Enter: start a fresh session*'
 
         resetLaunchWidget $widget (sessionRow $widget 'local')
-        (getLaunchWidgetLines $widget)[0] | Should -BeLike '*`[C`] continue in a fresh session*'
+        (getLaunchWidgetLines $widget)[0] | Should -BeLike '*`[N`] hand off to a new session*'
     }
 
     It "names a priced model's cost, and no cost for the default model" {
@@ -1314,18 +1365,18 @@ Describe "launch widget" {
 }
 
 Describe "handleLaunchRowKey" {
-    It "C on a session row marks it to continue in a fresh session, and selects it" {
+    It "N on a session row marks it to hand off to a new session, and selects it" {
         $row = @{ kind = 'session'; info = [pscustomobject]@{ sid = 'sid-1' }; widget = @{} }
 
-        handleLaunchRowKey $row ([pscustomobject]@{Key = 'C'}) | Should -Be 'select'
-        $row.continue | Should -BeTrue
+        handleLaunchRowKey $row ([pscustomobject]@{Key = 'N'}) | Should -Be 'select'
+        $row.handOff | Should -BeTrue
     }
 
-    It "C on the fresh row does nothing: there's no session to continue" {
+    It "N on the fresh row does nothing: there's no session to hand off" {
         $row = @{ kind = 'fresh'; widget = @{} }
 
-        handleLaunchRowKey $row ([pscustomobject]@{Key = 'C'}) | Should -BeFalse
-        $row.ContainsKey('continue') | Should -BeFalse
+        handleLaunchRowKey $row ([pscustomobject]@{Key = 'N'}) | Should -BeFalse
+        $row.ContainsKey('handOff') | Should -BeFalse
     }
 
     It "ignores any other key" {
@@ -1595,11 +1646,51 @@ Describe "buildRowFields" {
 
         $f = buildRowFields $entry $false $false $false 50 30
 
-        # Line 1 = prefix(2) + status(8) + nameField; line 2 = indent(10) + detail.
+        # Line 1 = prefix(2) + status(10) + nameField; line 2 = indent(12) + detail.
         ($f.prefix.Length + $f.status.Length + $f.nameField.Length) | Should -BeLessOrEqual 30
         ($f.indent.Length + $f.detail.Length)                       | Should -BeLessOrEqual 30
         $f.nameField | Should -Match '…'
         $f.detail    | Should -Match '…'
+    }
+    It "the marker names what Enter does: <expected>" -TestCases @(
+        @{ kind = 'fresh';  live = $false; changed = $false; expected = '[fresh]' }
+        @{ kind = 'resume'; live = $false; changed = $false; expected = '[resume]' }
+        @{ kind = 'resume'; live = $false; changed = $true;  expected = '[hand off]' }
+        @{ kind = 'pick';   live = $false; changed = $false; expected = '[pick]' }
+        @{ kind = 'resume'; live = $true;  changed = $false; expected = '[live]' }
+    ) {
+        param($kind, $live, $changed, $expected)
+        $widget = @{ harness = 'h'; ownHarness = 'h'; modelIndex = [int] $changed; ownModelIndex = 0; modelList = $null }
+        $entry  = [pscustomobject]@{planFile = 'C:/plans/a.md'; enterKind = $kind; enterRow = @{ kind = 'x'; widget = $widget }}
+
+        $f = buildRowFields $entry $false $live $false 10 200
+
+        $f.status.TrimEnd() | Should -Be $expected
+        $f.status.Length    | Should -Be 10
+    }
+
+    It "shows the model Enter would launch with after the name, and none on a pick row" {
+        Mock tryInvokeAgentModelList { @{ claude = @{ large = @{ displayName = 'Opus'; model = 'opus-x'; relativeCost = 5 } } } }
+        $entry  = [pscustomobject]@{planFile = 'C:/plans/a.md'; harness = 'claude'; model = 'opus-x'; enterKind = 'fresh'}
+        $widget = newLaunchWidget $entry $null 'tick-tock'
+        $entry | Add-Member enterRow @{ kind = 'fresh'; widget = $widget }
+        resetLaunchWidget $widget $entry.enterRow
+
+        $f = buildRowFields $entry $false $false $false 10 200
+        $f.modelField | Should -Match 'claude: Opus'
+        $f.nameField  | Should -Not -Match 'Opus'
+
+        $entry.enterKind = 'pick'
+        (buildRowFields $entry $false $false $false 10 200).modelField | Should -BeNullOrEmpty
+    }
+
+    It "truncates the model field to what's left of line 1" {
+        $widget = @{ harness = 'a-very-long-harness-name'; modelList = $null }
+        $entry  = [pscustomobject]@{planFile = 'C:/plans/a.md'; enterKind = 'fresh'; enterRow = @{ kind = 'fresh'; widget = $widget }}
+
+        $f = buildRowFields $entry $false $false $false 10 30
+
+        ($f.prefix.Length + $f.status.Length + $f.nameField.Length + $f.modelField.Length) | Should -BeLessOrEqual 30
     }
 }
 
@@ -2239,7 +2330,7 @@ Describe "openProject" {
         $script:pickerItems[1].model   | Should -Be 'Opus'
     }
 
-    It "a session row with its settings changed continues in a fresh session, with those settings" {
+    It "a session row with its settings changed hands off to a new session, with those settings" {
         $plan  = newPlan 'session-changed' 'ready-to-implement'
         $entry = newEntry $plan @("sid-1")
         $db    = newDb $entry
@@ -2255,7 +2346,7 @@ Describe "openProject" {
         $script:launched.rest[$i + 1] | Should -Be 'Opus'
     }
 
-    It "a session row's harness change launches the continuation in that harness" {
+    It "a session row's harness change launches the hand-off in that harness" {
         $plan  = newPlan 'session-harness' 'ready-to-implement'
         $entry = newEntry $plan @("sid-1") 'claude'
         $db    = newDb $entry
@@ -2434,7 +2525,7 @@ Describe "openProject" {
 
         $script:reportCleared | Should -BeTrue
     }
-    It "C on a session row: a fresh launch that continues it, with the session's own model" {
+    It "N on a session row: a new session it hands off to, with the session's own model" {
         $plan  = newPlan 'continue' 'ready-to-implement'
         $entry = newEntry $plan @("sid-1")
         $db    = newDb $entry
@@ -2444,7 +2535,7 @@ Describe "openProject" {
         Mock getSessionModel { 'Opus' }
         Mock Get-SessionRecord { @{ steps = @('Step 1') } }   # unspent: the picker starts on it, the widget on its settings
         Mock tryInvokeAgentModelList { @{ claude = @{ large = @{ displayName = 'Opus'; model = 'Opus'; relativeCost = 5 } } } }
-        Mock pickFromList { $items[1].continue = $true; return 1 }
+        Mock pickFromList { $items[1].handOff = $true; return 1 }
 
         $result = openProject $db $entry @()
 
@@ -2462,7 +2553,7 @@ Describe "openProject" {
         $entry.cwd            | Should -Be (normalizePath $PWD.Path)
     }
 
-    It "C on a branch-review plan: a single launch, never the unattended run" {
+    It "N on a branch-review plan: a single launch, never the unattended run" {
         $plan = "$script:plansRoot/continue-br.md"
         Set-Content $plan @('---', 'current-unit:', '  first: "Step 1: first"', '  state: ready-to-implement',
                              'workflow: branch-review', 'automatable: *', '---', '# continue-br', '', '## Step 1: first')
@@ -2471,7 +2562,7 @@ Describe "openProject" {
         Mock getSessionInfos { @(newInfo 'sid-1' (Get-Date)) }
         Mock getHarnessDescriptor { @{ name = 'claude'; headlessFlag = '--x' } }
         Mock runBranchReviewRun { }
-        Mock pickFromList { $items[1].continue = $true; return 1 }
+        Mock pickFromList { $items[1].handOff = $true; return 1 }
 
         openProject $db $entry @()
 
@@ -2479,7 +2570,7 @@ Describe "openProject" {
         $script:launched.rest | Should -Contain '-ContinuedFrom:"sid-1"'
     }
 
-    It "through the real picker: a model changed on a session row, after moving away and back, reaches the continuation" {
+    It "through the real picker: a model changed on a session row, after moving away and back, reaches the hand-off" {
         $plan  = newPlan 'continue-keys' 'ready-to-implement'
         $entry = newEntry $plan @("sid-1")
         $db    = newDb $entry
@@ -2517,6 +2608,352 @@ Describe "openProject" {
         $script:launched.rest | Should -Contain '--resume'
         $script:launched.rest | Should -Not -Contain '--model'
         $script:launched.rest | Should -Not -Contain '-ContinuedFrom:"sid-1"'
+    }
+    It "a fresh launch remembers its model on the entry, the default model as null (<modelIndex>)" -TestCases @(
+        @{ modelIndex = 0; expected = 'Opus' }
+        @{ modelIndex = 1; expected = $null }
+    ) {
+        param($modelIndex, $expected)
+        $plan  = newPlan "remember-$modelIndex" 'ready-to-implement'
+        $entry = newEntry $plan
+        $entry | Add-Member model 'stale'
+        $db    = newDb $entry
+        Mock tryInvokeAgentModelList { @{ claude = @{ large = @{ displayName = 'Opus'; model = 'Opus'; relativeCost = 5 } } } }
+        Mock pickFromList { $items[0].widget.modelIndex = $modelIndex; return 0 }
+
+        openProject $db $entry @()
+
+        $entry.model | Should -Be $expected
+        Should -Invoke saveDb -Times 1
+    }
+
+    It "a resume leaves the remembered model alone" {
+        $plan  = newPlan 'remember-resume' 'ready-to-implement'
+        $entry = newEntry $plan @("sid-1")
+        $entry | Add-Member model 'Opus'
+        $db    = newDb $entry
+        Mock getSessionInfos { @(newInfo 'sid-1' (Get-Date)) }
+        Mock getSessionModel { 'local' }
+        Mock pickFromList { return 1 }   # the session row
+
+        openProject $db $entry @()
+
+        $script:launched.rest | Should -Contain '--resume'
+        $entry.model          | Should -Be 'Opus'
+    }
+}
+
+Describe "getEnterTarget" {
+    BeforeAll {
+        function shown([string] $sid, [bool] $spent) { @{ info = [pscustomobject]@{ sid = $sid }; spent = $spent } }
+    }
+
+    It "fresh when no session is shown" {
+        (getEnterTarget @()).kind | Should -Be 'fresh'
+    }
+
+    It "fresh when every shown session is spent" {
+        (getEnterTarget @((shown 'a' $true), (shown 'b' $true))).kind | Should -Be 'fresh'
+    }
+
+    It "resumes the one unspent session, wherever it is in the list" {
+        $target = getEnterTarget @((shown 'a' $true), (shown 'b' $false), (shown 'c' $true))
+
+        $target.kind     | Should -Be 'resume'
+        $target.info.sid | Should -Be 'b'
+    }
+
+    It "picks when several are unspent: which to resume is the user's call" {
+        (getEnterTarget @((shown 'a' $false), (shown 'b' $false))).kind | Should -Be 'pick'
+    }
+}
+
+Describe "main screen" {
+    BeforeAll {
+        $script:mainRoot = ((New-Item -ItemType Directory "TestDrive:\plans-main").FullName -replace '\\', '/').TrimEnd('/')
+
+        function newMainPlan([string] $name, [string] $state = 'ready-to-implement') {
+            $path = "$script:mainRoot/$name.md"
+            Set-Content $path @("# $name", "", "## Step 1: first")
+            $null = Set-PlanState -PlanFile $path -State $state
+            return $path
+        }
+
+        # An entry with its main-screen info attached, as buildLauncherContext leaves it. $unspent are the sessions
+        # whose record names the plan's step; $spent have none.
+        function newMainEntry([string] $plan, [string[]] $unspent = @(), [string[]] $spent = @()) {
+            $script:unspentIds = $unspent
+            $entry = [pscustomobject]@{ planFile = $plan; cwd = 'C:/de'; sessionIds = @($unspent + $spent); harness = 'claude' }
+            $db = [System.Collections.Generic.List[object]]::new(); $db.Add($entry)
+            attachEntryInfo $db
+            return $entry
+        }
+    }
+
+    BeforeEach {
+        Mock saveDb { }
+        Mock Write-Host { }
+        Mock clearConsole { }
+        Mock Read-Host { "" }
+        Mock getSessionInfos { param($sessionIds) @($sessionIds | Where-Object { $_ } | ForEach-Object {
+            [pscustomobject]@{ sid = $_; lastActive = (Get-Date).AddMinutes(1); summary = 's'; path = "C:/logs/$_.jsonl" }
+        }) }
+        Mock Get-SessionRecord { if ($SessionId -in $script:unspentIds) { @{ steps = @('Step 1') } } }
+        Mock getSessionModel { 'local' }
+        Mock tryInvokeAgentModelList { @{ claude = @{
+            local = @{ displayName = 'Local'; model = 'local'; relativeCost = 0 }
+            large = @{ displayName = 'Opus';  model = 'Opus';  relativeCost = 5 }
+        } } }
+        Mock openProject { $script:openedPicker = $true; return $true }
+        $script:openedPicker = $false
+        $script:launched = $null
+        Mock launchCl {
+            $script:launched = @{harness = $harness; cwd = $cwd; planFile = $planFile; rest = @($args)}
+            return 0
+        }
+    }
+
+    Context "launchFromMain" {
+        It "fresh: launches into the state's phase with the row's model, without the picker" {
+            $plan  = newMainPlan 'main-fresh'
+            $entry = newMainEntry $plan
+            $db    = [System.Collections.Generic.List[object]]::new(); $db.Add($entry)
+            cycleEntryModel $entry 1 | Should -BeTrue   # <default> → Local (the list wraps)
+
+            launchFromMain $db $entry @() | Should -BeTrue
+
+            $script:openedPicker  | Should -BeFalse
+            $script:launched.rest | Should -Contain "Please do the next step in $plan"
+            $i = [array]::IndexOf([object[]]$script:launched.rest, '--model')
+            $script:launched.rest[$i + 1] | Should -Be 'local'
+            $entry.model          | Should -Be 'local'
+        }
+
+        It "resume: resumes the one unspent session, with no --model" {
+            $plan  = newMainPlan 'main-resume'
+            $entry = newMainEntry $plan @('sid-1') @('sid-0')
+            $db    = [System.Collections.Generic.List[object]]::new(); $db.Add($entry)
+
+            launchFromMain $db $entry @() | Should -BeTrue
+
+            $script:launched.rest | Should -Contain '--resume'
+            $script:launched.rest | Should -Contain 'sid-1'
+            $script:launched.rest | Should -Not -Contain '--model'
+        }
+
+        It "a model changed on a resume row hands the session off to a new one, and says so" {
+            $plan  = newMainPlan 'main-continue'
+            $entry = newMainEntry $plan @('sid-1')
+            $db    = [System.Collections.Generic.List[object]]::new(); $db.Add($entry)
+            cycleEntryModel $entry 1 | Should -BeTrue   # local → Opus
+
+            (buildRowFields $entry $true $false $false 10 200).status.TrimEnd() | Should -Be '[hand off]'
+            launchFromMain $db $entry @() | Should -BeTrue
+
+            $script:launched.rest | Should -Not -Contain '--resume'
+            $script:launched.rest | Should -Contain '-ContinuedFrom:"sid-1"'
+            $i = [array]::IndexOf([object[]]$script:launched.rest, '--model')
+            $script:launched.rest[$i + 1] | Should -Be 'Opus'
+        }
+
+        It "-HandOff hands the resume row's session off to a new one, with its own model" {
+            $plan  = newMainPlan 'main-n'
+            $entry = newMainEntry $plan @('sid-1')
+            $db    = [System.Collections.Generic.List[object]]::new(); $db.Add($entry)
+
+            launchFromMain $db $entry @() -HandOff | Should -BeTrue
+
+            $script:launched.rest | Should -Contain '-ContinuedFrom:"sid-1"'
+            $script:launched.rest | Should -Contain (getContinuePrompt 'sid-1' $plan 'C:/logs/sid-1.jsonl')
+            $i = [array]::IndexOf([object[]]$script:launched.rest, '--model')
+            $script:launched.rest[$i + 1] | Should -Be 'local'
+        }
+
+        It "several unspent sessions: opens the picker instead" {
+            $entry = newMainEntry (newMainPlan 'main-pick') @('sid-1', 'sid-2')
+            $db    = [System.Collections.Generic.List[object]]::new(); $db.Add($entry)
+
+            launchFromMain $db $entry @() | Should -BeTrue
+
+            $script:openedPicker | Should -BeTrue
+            Should -Invoke launchCl -Times 0
+        }
+
+        It "a live entry goes to openProject, which refuses it" {
+            $entry = newMainEntry (newMainPlan 'main-live') @('sid-1')
+            $db    = [System.Collections.Generic.List[object]]::new(); $db.Add($entry)
+
+            $null = launchFromMain $db $entry @('sid-1')
+
+            $script:openedPicker | Should -BeTrue
+            Should -Invoke launchCl -Times 0
+        }
+
+        It "the phase comes from the plan as it is now, not as the row last read it" {
+            $plan  = newMainPlan 'main-phase' 'ready-to-implement'
+            $entry = newMainEntry $plan
+            $db    = [System.Collections.Generic.List[object]]::new(); $db.Add($entry)
+            $null  = Set-PlanState -PlanFile $plan -State 'ready-to-refine'
+
+            $null = launchFromMain $db $entry @()
+
+            $script:launched.rest | Should -Contain "Please refine the next step in $plan"
+        }
+
+        It "the workflow comes from the plan as it is now, too" {
+            $plan  = newMainPlan 'main-workflow' 'ready-to-refine'   # tick-tock
+            $entry = newMainEntry $plan
+            $db    = [System.Collections.Generic.List[object]]::new(); $db.Add($entry)
+            $null  = Set-PlanState -PlanFile $plan -Workflow 'step-review'
+
+            $null = launchFromMain $db $entry @()
+
+            $script:launched.rest | Should -Contain "Please refine (if needed) and implement the next step in $plan"
+        }
+    }
+
+    Context "cycleEntryModel" {
+        It "does nothing on a pick row: the picker decides there" {
+            $entry = newMainEntry (newMainPlan 'cycle-pick') @('sid-1', 'sid-2')
+
+            cycleEntryModel $entry 1 | Should -BeFalse
+        }
+
+        It "does nothing on a live row, and shows no model there: Enter and C refuse a live plan" {
+            $entry = newMainEntry (newMainPlan 'cycle-live') @('sid-1')
+            $before = $entry.enterRow.widget.modelIndex
+
+            cycleEntryModel $entry 1 $true | Should -BeFalse
+
+            $entry.enterRow.widget.modelIndex | Should -Be $before
+            (buildRowFields $entry $true $true $false 10 200).modelField | Should -BeNullOrEmpty
+        }
+
+        It "a fresh row starts on the plan's remembered model" {
+            $plan  = newMainPlan 'cycle-remembered'
+            $script:unspentIds = @()
+            $entry = [pscustomobject]@{ planFile = $plan; cwd = 'C:/de'; sessionIds = @(); harness = 'claude'; model = 'Opus' }
+            updateEntryInfo $entry
+
+            getLaunchWidgetModel $entry.enterRow.widget | Should -Be 'Opus'
+        }
+    }
+
+    Context "getHandOffRefusal" {
+        It "<case>" -TestCases @(
+            @{ case = 'nothing to refuse on a resume row'; kind = 'resume'; pattern = $null }
+            @{ case = 'no session on a fresh row';         kind = 'fresh';  pattern = '*no session to hand off*' }
+            @{ case = 'several sessions on a pick row';    kind = 'pick';   pattern = '*Tab*' }
+        ) {
+            param($kind, $pattern)
+            $msg = getHandOffRefusal ([pscustomobject]@{ enterKind = $kind })
+            if ($pattern) { $msg | Should -BeLike $pattern } else { $msg | Should -BeNullOrEmpty }
+        }
+    }
+    Context "renderList" {
+        BeforeEach {
+            Mock getConsoleWidth { 200 }
+            $script:written = [System.Collections.Generic.List[string]]::new()
+            Mock Write-Host { $script:written.Add([string] $Object) }
+        }
+
+        It "shows each row's marker, name and Enter's model, and the keys that act on them" {
+            $entry = newMainEntry (newMainPlan 'render-me') @('sid-1')
+            $db    = [System.Collections.Generic.List[object]]::new(); $db.Add($entry)
+
+            renderList $db 0 @() @() @() @() 'oops'
+
+            $out = $script:written -join '|'
+            $out | Should -BeLike '*`[resume`]*render-me.md*claude: Local*'
+            $out | Should -BeLike '*✗ oops*'
+            $legend = @($script:written | Where-Object { $_ -match '^  \[' })
+            $legend | Should -Be @(
+                '  [↑↓] navigate              [M] move               [Enter] launch'
+                '  [Tab] sessions & options   [N] hand off           [P] plan         [D] discuss   [C] close   [V] view file'
+                '  [‹ ›] model                [W] workflow           [S] state        [H] harness'
+                '  [O] open another plan      [R] register session'
+                '  [Q] quit'
+            )
+            Should -Invoke clearConsole -Times 1
+        }
+    }
+    Context "moveEntry" {
+        BeforeAll {
+            function abcDb {
+                $db = [System.Collections.Generic.List[object]]::new()
+                foreach ($n in 'a', 'b', 'c') { $db.Add([pscustomobject]@{ planFile = $n }) }
+                return ,$db
+            }
+        }
+
+        It "moves the entry <direction> and returns its new index" -TestCases @(
+            @{ direction = -1; index = 1; expectedIndex = 0; expectedOrder = @('b', 'a', 'c') }
+            @{ direction = 1;  index = 1; expectedIndex = 2; expectedOrder = @('a', 'c', 'b') }
+        ) {
+            param($direction, $index, $expectedIndex, $expectedOrder)
+            $db = abcDb
+
+            moveEntry $db $index $direction | Should -Be $expectedIndex
+
+            @($db.planFile) | Should -Be $expectedOrder
+        }
+
+        It "stays put at either end, rather than wrapping" -TestCases @(
+            @{ index = 0; direction = -1 }
+            @{ index = 2; direction = 1 }
+        ) {
+            param($index, $direction)
+            $db = abcDb
+
+            moveEntry $db $index $direction | Should -Be $index
+
+            @($db.planFile) | Should -Be @('a', 'b', 'c')
+        }
+    }
+
+    Context "renderList while moving" {
+        BeforeEach {
+            Mock getConsoleWidth { 200 }
+            $script:written = [System.Collections.Generic.List[string]]::new()
+            Mock Write-Host { $script:written.Add([string] $Object) }
+        }
+
+        It "marks the moving row and shows only the move keys" {
+            $entry = newMainEntry (newMainPlan 'render-move')
+            $db    = [System.Collections.Generic.List[object]]::new(); $db.Add($entry)
+
+            renderList $db 0 @() @() @() @() $null $null $true
+
+            $script:written | Should -Contain '↕ '
+            $out = $script:written -join '|'
+            $out | Should -BeLike '*`[↑↓`] move*'
+            $out | Should -Not -BeLike '*`[Tab`]*'
+        }
+
+        It "offers M among the normal keys" {
+            $entry = newMainEntry (newMainPlan 'render-nomove')
+            $db    = [System.Collections.Generic.List[object]]::new(); $db.Add($entry)
+
+            renderList $db 0 @() @() @() @() $null
+
+            ($script:written -join '|') | Should -BeLike '*`[M`] move*'
+            ($script:written -join '|') | Should -Not -BeLike '*Moving the selected plan*'
+        }
+    }
+    Context "formatKeyLegend" {
+        It "pads each column to its widest cell, so columns line up across rows of different lengths" {
+            $lines = formatKeyLegend @(
+                ,@('[A] a', '[B] bbbb', '[C] c')
+                ,@('[D] dddddd', '[E] e')
+                ,@('[F] f')
+            )
+
+            $lines | Should -Be @(
+                '  [A] a        [B] bbbb   [C] c'
+                '  [D] dddddd   [E] e'
+                '  [F] f'
+            )
+        }
     }
 }
 
@@ -3408,10 +3845,7 @@ Describe "getLaunchAction" {
         @{ State = 'ready-for-user-review'; Expected = 'review' }
     ) {
         param($State, $Expected)
-        $a = getLaunchAction (newPlanState $State) $false
-
-        $a.kind   | Should -Be 'fresh'
-        $a.intent | Should -Be $Expected
+        (getLaunchAction (newPlanState $State)).intent | Should -Be $Expected
     }
 
     It "a refined step awaiting review is the user's checkpoint in tick-tock" -TestCases @(
@@ -3419,7 +3853,7 @@ Describe "getLaunchAction" {
         @{ Workflow = 'tick-tock' }
     ) {
         param($Workflow)
-        (getLaunchAction (newPlanState 'ready-for-refined-step-review' $true $Workflow) $false).intent |
+        (getLaunchAction (newPlanState 'ready-for-refined-step-review' $true $Workflow)).intent |
             Should -Be 'review'
     }
 
@@ -3428,7 +3862,7 @@ Describe "getLaunchAction" {
         @{ Workflow = 'branch-review' }
     ) {
         param($Workflow)
-        (getLaunchAction (newPlanState 'ready-for-refined-step-review' $true $Workflow) $false).intent |
+        (getLaunchAction (newPlanState 'ready-for-refined-step-review' $true $Workflow)).intent |
             Should -Be 'implement'
     }
 
@@ -3437,30 +3871,17 @@ Describe "getLaunchAction" {
         @{ State = 'discussing' }
     ) {
         param($State)
-        (getLaunchAction (newPlanState $State) $false).intent | Should -Be 'refine'
+        (getLaunchAction (newPlanState $State)).intent | Should -Be 'refine'
     }
 
     It "a skeleton — no steps yet — gets the plan intent, since there is no next step to refine" {
-        (getLaunchAction (newPlanState $null $false) $false).intent | Should -Be 'plan'
+        (getLaunchAction (newPlanState $null $false)).intent | Should -Be 'plan'
     }
 
     It "a stepless file whose state is set still follows the state" {
-        (getLaunchAction (newPlanState 'ready-to-implement' $false) $false).intent | Should -Be 'implement'
+        (getLaunchAction (newPlanState 'ready-to-implement' $false)).intent | Should -Be 'implement'
     }
 
-    It "sessions present: resume, for every stored state" -TestCases @(
-        @{ State = 'ready-to-refine' }
-        @{ State = 'ready-for-refined-step-review' }
-        @{ State = 'ready-to-implement' }
-        @{ State = 'ready-for-user-review' }
-    ) {
-        param($State)
-        (getLaunchAction (newPlanState $State) $true).kind | Should -Be 'resume'
-    }
-
-    It "a resume action still carries the default intent, for the picker's start-fresh row" {
-        (getLaunchAction (newPlanState 'ready-to-implement') $true).intent | Should -Be 'implement'
-    }
 }
 
 Describe "getSessionPickerTitle" {

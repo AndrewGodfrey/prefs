@@ -30,18 +30,21 @@ label" column is the word shown in the TUI (`displayState`/`Get-PlanStageLabel`,
 only; agents read/write the stored state.
 
 <!-- prettier-ignore -->
-| Stored state                    | Display label | Enters phase   | + no resumable session | + resumable session(s)                     |
-|---------------------------------|---------------|----------------|------------------------|--------------------------------------------|
-| `ready-to-refine`               | refining      | `refine`       | fresh launch           | picker (see Default selection below)       |
-| `ready-for-refined-step-review` | refining      | `review` †     | fresh launch           | picker                                     |
-| `ready-to-implement`            | coding        | `implement`    | fresh launch           | picker                                     |
-| `ready-for-user-review`         | reviewing     | `review`       | fresh launch           | picker                                     |
+| Stored state                    | Display label | Enters phase   |
+|---------------------------------|---------------|----------------|
+| `ready-to-refine`               | refining      | `refine`       |
+| `ready-for-refined-step-review` | refining      | `review` †     |
+| `ready-to-implement`            | coding        | `implement`    |
+| `ready-for-user-review`         | reviewing     | `review`       |
 
 † `implement` in `step-review` and `branch-review`: there the agent advances past that checkpoint itself, so
 the state can only mean a session refined the step and stopped before implementing it.
 
-`getLaunchAction` is the pure dispatch function: plan state + session availability → kind (`fresh`/`resume`)
-+ Enters default phase (see Launch keys below). Missing or unrecognized state is treated as
+Whether Enter launches fresh into that phase or resumes a session depends on the sessions, not the state: see
+"Enter on the main screen" below.
+
+`getLaunchAction` is the pure function giving a fresh launch's phase from the plan state (see Launch keys
+below). Missing or unrecognized state is treated as
 `ready-to-refine`. A file with no `## Step` headings is a skeleton with no next step to refine, so it
 defaults to `plan` instead.
 
@@ -70,36 +73,77 @@ A session is spent when its work is done (`sessionIsSpent`):
 Steps match by their `Step N` label (`Get-PlanStepId`), so renaming a step's title doesn't change the answer. A
 session with no step on record is spent: a session from before steps were recorded, or one started outside pl. The
 rule reads the plan file each time, so a `/wrap` run from any session retires every session that worked on that
-step. `openProject` reads the record of each session row it shows (`Get-SessionRecord`); pl stores nothing in
+step. `getShownSessions` reads the record of each session it shows (`Get-SessionRecord`); pl stores nothing in
 `db.json` for this.
 
 ## Main view
 
 Two lines per db entry, so the plan's name and where it's pointing stop competing for width:
-- Line 1: status marker + plan filename — the identity.
+- Line 1: status marker + plan filename (the identity), then the harness and model Enter would launch with
+  (`getLaunchWidgetSettings`, e.g. `claude: Opus (cost x5)`); nothing on a `[pick]` row, whose launch the picker
+  sets up, nor on a `[live]` row, which has no launch (and whose target ignores the live session, so the model
+  wouldn't reliably be that session's).
 - Line 2: indented under the name, the frontmatter state (`<state>: <next-step>` when a pointer is
   set, else the bare state, else `-`) and, for a plan open on another machine, an `⚠ other-machine`
   flag (see cross-machine visibility below).
 
-The marker on line 1 shows what Enter will do:
+The marker on line 1 shows what Enter will do (`getEnterMarker`):
 
 - `[live]` — a session for this plan is running now; Enter is blocked (pl can't switch focus to it)
-- `[resume]` — Enter opens the session picker
 - `[fresh]` — Enter starts a fresh session
+- `[resume]` — Enter resumes the plan's one unspent session
+- `[hand off]` — as `[resume]`, but its model was changed, so Enter hands the session off to a new one
+- `[pick]` — several sessions are unspent; Enter opens the picker to choose
 
 While idle, the list stays fresh: pl polls each open plan's file mtime on a 100 ms tick (`refreshIfChanged`)
 and re-renders a row only when its plan file was touched — by a session, by hand, or by a run on another
-machine — so a row's `state`/`nextStep` doesn't wait for a key to be re-read.
+machine — so a row's `state`/`nextStep` doesn't wait for a key to be re-read. That re-read also resets a model
+changed on that row.
 
-Keys: `Enter` launch, `P` plan, `D` discuss, `V` view plan file, `C` close, `S` state, `W` workflow,
-`H` harness, `O` open another plan, `R` register session, `Q`/`Esc` quit.
+The key legend groups the keys by what they act on, its columns lined up (`formatKeyLegend`):
+
+```
+  [↑↓] navigate              [M] move               [Enter] launch
+  [Tab] sessions & options   [N] hand off           [P] plan         [D] discuss   [C] close   [V] view file
+  [‹ ›] model                [W] workflow           [S] state        [H] harness
+  [O] open another plan      [R] register session
+  [Q] quit
+```
+
+The first line moves around the list, and launches the usual way. The second holds the other things to do with
+the selected plan: the picker (`Tab`), a hand-off, a launch in a fixed phase (`P`, `D`), closing it, viewing its
+file. The third changes the selected plan's settings without launching. The fourth adds plans. `Esc` quits too.
+
+The rows are in `db.json`'s order: a plan opened with `O` or `R` joins at the end, and nothing else reorders them
+except `M`. `M` starts a move mode (the selected row's prefix becomes `↕`): ↑/↓ move that plan one place
+(`moveEntry`, stopping at either end) and save `db.json` each time; `M`, Enter or Esc end the mode.
+
+### Enter on the main screen
+
+The common launch needs no second screen. Each entry's target (`getEnterTarget`, attached by `updateEntryInfo`
+as `enterKind` and `enterRow`) comes from the sessions the picker would show (`getShownSessions`: the 3 most
+recently active, each with whether it's spent, see Spent sessions above):
+
+- none unspent: a fresh launch into the state's phase;
+- one unspent: resume it;
+- several unspent: the picker, since which one is the user's call.
+
+`launchFromMain` launches the target row through the same code as the picker (`launchRow`), with the phase read
+from the plan again at launch. A `[live]` plan goes to the picker's live check.
+
+The row carries a launch widget like the picker's (see below), so ←/→ cycle its model in place
+(`cycleEntryModel`, not on a `[live]` or `[pick]` row): on a fresh row from the plan's remembered model (see
+db.json), on a resume row from the session's own, where a change turns Enter into a hand-off. Each row keeps its own
+change while the selection moves. `N` hands a `[resume]` row's session off to a new one with the row's settings
+(`launchFromMain -HandOff`); on any other row it says why it can't (`getHandOffRefusal`). `H` re-reads the row, so
+its model list follows the new harness.
 
 ## Launch keys: Enter, P, D
 
-Three keys launch a session — they share the same picker and machinery (`openProject`), differing
-only in which phase's prompt a fresh launch gets. `Enter` launches into whatever phase
-`getLaunchAction` derives from state (see the table above); `P` always forces `plan`; `D` always
-forces `discuss`.
+Three keys launch a session, differing only in which phase's prompt a fresh launch gets. `Enter` launches into
+whatever phase `getLaunchAction` derives from state (see the table above), from the main screen (see above) or,
+with several unspent sessions, through the picker; `P` always forces `plan` and `D` always forces `discuss`, both
+through the picker (`openProject`). `Tab` opens the picker with Enter's phase.
 
 <!-- prettier-ignore -->
 | Phase       | The session is asked to                                                 |
@@ -125,13 +169,15 @@ later phase can vary with the mode the same way.
 The fresh row's label (`buildLaunchRowLabel`) is the phase and then the next-step pointer when one is set — e.g.
 `(start fresh session)   implement   Step 9: The launch UI` — so it doubles as the check that the plan is in the
 state you thought before you commit to a launch. The phase is only on the fresh row: a resume sends no prompt, and
-a continuation sends its own. The pointer is last because a step title has no length limit, and the picker
+a hand-off sends its own. The pointer is last because a step title has no length limit, and the picker
 truncates a label that overflows the console width: anything after the title would be the part that vanishes.
 
-Every launch goes through the same picker (`pickFromList`), even with zero sessions — the
-"(start fresh session)" row is always present, and always first. For `Enter` and `P`, when sessions are
-resumable, the 3 most recently active are listed below it; older associations stay in the db, unshown. `D` never offers to resume — it's
-a way to talk, not to continue whatever a live session was doing, so its picker always shows the fresh row alone.
+The picker (`openProject` → `pickFromList`) is the override screen: spent sessions, a choice among several
+unspent ones, a non-default phase, the harness, the workflow, and `N`. It shows even with zero sessions; the
+"(start fresh session)" row is always present, and always first. Except under `D`, when sessions are resumable,
+the 3 most recently active are listed below it; older associations stay in the db, unshown. `D` never offers to
+resume — it's a way to talk, not to continue whatever a live session was doing, so its picker always shows the
+fresh row alone.
 
 Default selection: the most recent session row that isn't spent (see Spent sessions above), else the fresh row,
 on the grounds that a spent session's work is in the plan file, which carries the phase forward. The review states
@@ -146,21 +192,21 @@ starting on a session row below it reads as the exception it is.
   The plan stays tracked either way.
 - **Fresh**: the entry's cwd is refreshed to the current directory and the phase's prompt is passed
   to `cl`, with a session id when the harness's launcher doesn't supply one (`getFreshSessionArgs`).
-- **Continue** (see below): a fresh launch that carries a listed session's work on.
+- **Hand off** (see below): a fresh launch that carries a listed session's work on.
 
 ### The launch widget
 
 Under the list, one widget shows what a launch from the selected row will use (`getLaunchWidgetLines`):
 
 ```
-  Enter: resume   claude: Opus (cost x5)   ‹ › model  [H] harness  [C] continue in a fresh session
+  Enter: resume   claude: Opus (cost x5)   ‹ › model  [H] harness  [N] hand off to a new session
   [W] workflow: step-review
 ```
 
 It follows the selection (`pickFromList`'s `$onSelect` → `resetLaunchWidget`). On a session row it starts on the
 session's own harness and model, read from its log (`getSessionModel`, below), so `Enter: resume`. On the fresh row
-it starts on the entry's harness and `<default>`. Moving to another row discards a change, so returning to a
-session shows its own settings again.
+it starts on the entry's harness and the plan's remembered model (see db.json) when that harness's list has it,
+else `<default>`. Moving to another row discards a change, so returning to a session shows its own settings again.
 
 - **Model** — ←/→. The choices come from `Get-AgentModelList` when it's on PATH (an optional, de-supplied
   command) and covers the harness: cost-sorted, plus a trailing `<default>` (no `--model` arg — the harness
@@ -169,14 +215,14 @@ session shows its own settings again.
   the harness alone.
 - **Harness** — `H`. Cycles the picker-keyed harnesses (the same set the main list's `H` offers), with that
   harness's model list. On the fresh row it writes the db entry, so later launches use it too. On a session row
-  it's for this launch only: the entry's harness decides whose session store pl lists, so a continuation in
+  it's for this launch only: the entry's harness decides whose session store pl lists, so a hand-off to
   another harness isn't offered later (a known gap: pl lists one harness's sessions per plan).
 - **Workflow** — `W`. Cycles `tick-tock` → `step-review` → `branch-review` (wraps), and writes immediately through
   `Set-PlanState`; the launch's prompt and branch-review dispatch use the new value. Cycling into `branch-review`
   runs the commit-grant prompt (`setCommitGrant`), the same flow the main list's `W` uses. The main-list `W`
   screen stays as the repair path for a plan you haven't launched into yet.
 
-Changing the harness or model on a session row turns Enter into a continuation, and `Enter:` says so. There's no
+Changing the harness or model on a session row turns Enter into a hand-off, and `Enter:` says so. There's no
 resume with a different model: a harness may refuse a provider switch on resume, and a switch within one is the
 harness's own business.
 
@@ -202,15 +248,16 @@ The text is the session's closing statement (`accomplished`), newlines collapsed
 where the adapter reports one; otherwise its `summary` (each adapter's own: e.g. Claude Code's index summary, or
 the first prompt truncated to 60 chars), else the sid.
 
-### Continue a session in a fresh one (C)
+### Hand off to a new session (N)
 
-`C` on a session row launches a fresh session that carries that one's work on: the model-change case, or a session
+`N` on a session row launches a new session that carries that one's work on: the model-change case, or a session
 that ran out of context, with the widget's harness and model as shown (the session's own unless changed). Enter
 does the same once those are changed (`launchWidgetChanged`). `handleLaunchRowKey` marks the row, and
-`pickFromList` returns it. The launch is otherwise a fresh
-one (new session id, cwd refresh), never a branch-review run. Its prompt (`getContinuePrompt`) names
-the predecessor's id, the plan and the predecessor's log, and pl passes `-ContinuedFrom` to `cl` (see "The
-session's plan" below).
+`pickFromList` returns it. The main screen's `N` does the same for a `[resume]` row (see "Enter on the main
+screen"). Resume is the other way back to a session: the same session, its context intact. The hand-off is
+otherwise a fresh launch (new session id, cwd refresh), never a branch-review run. Its prompt (`getContinuePrompt`)
+names the predecessor's id, the plan and the predecessor's log, and pl passes `-ContinuedFrom` to `cl` (see "The
+session's plan" below), so the record calls the link `continuedFrom`.
 
 ## O / R / S / W / H / V / C
 
@@ -243,10 +290,12 @@ session's plan" below).
 
 ## db.json
 
-`~/prat/auto/context/db.json` — an array of `{planFile, cwd, sessionIds, harness}`. That is the whole
+`~/prat/auto/context/db.json` — an array of `{planFile, cwd, sessionIds, harness, model}`. That is the whole
 schema: `loadDb` projects to exactly these fields, so a legacy `state` field on disk is silently dropped
-and gone after the next save. `sessionIds` accumulate — they are never reset wholesale; sessions simply
-stop being offered once their jsonl disappears.
+and gone after the next save. `model` is the model of the plan's last fresh launch (fresh row, hand-off or
+branch-review run, from either screen; `null` for `<default>`), which the fresh row starts on; a resume doesn't
+change it. An entry from before it loads as `null`. `sessionIds` accumulate — they are never reset wholesale;
+sessions simply stop being offered once their jsonl disappears.
 
 On startup, entries whose plan file no longer exists are dropped (`loadLauncherDb`). The `end-plan` skill
 relies on this: deleting the plan file is how a finished plan leaves the launcher.
@@ -258,7 +307,7 @@ writes it, with the harness, into the session's record (prat's `lib/agents/sessi
 `--session-id`/`--resume` id on the command line, so a later resume without pl still finds the plan. A session
 launched without one gets its plan when its agent recognizes it (`Set-SessionFocus`, from the
 `update-session-focus` skill). A session started to continue another copies that one's plan and workstream id
-(`Set-SessionFocus -ContinuedFrom`), and its record's `continuedFrom` names the predecessor. pl's `C` has
+(`Set-SessionFocus -ContinuedFrom`), and its record's `continuedFrom` names the predecessor. pl's `N` (hand off) has
 `Invoke-AgentSession.ps1` do that at launch, from `cl`'s `-ContinuedFrom`, with the launch's plan in place of the
 predecessor's. A fresh copilot session has no id to record it under, so there the prompt naming the predecessor is
 what gets its agent to record the link.
@@ -348,8 +397,8 @@ doesn't also fire one identical "done" notification per step.
 
 After `cl` exits, pl rebuilds its context and re-enters the TUI with the exited plan re-selected. `Q`/`Esc`
 are the only real exits. Combined with accumulating `sessionIds`, this gives the instruction-reload cycle:
-quit CC → land in pl → Enter → the session row, the default while its step is still in the plan (see Default
-selection above).
+quit CC → land in pl → Enter → resume that session, while its step is still in the plan and it's the only unspent
+one (see "Enter on the main screen" above).
 
 A failure has to survive that re-entry to be readable, which is what `buildChildCommand`'s trailing
 `exit $LASTEXITCODE` is for: pwsh adopts that variable as its own exit code only when the
