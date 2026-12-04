@@ -56,6 +56,7 @@ If I say "Why did you X?", what I mean is: "Please analyze X. If it was a mistak
 context, so that a fresh agent won't do that again. First consider whether some existing context can simply be
 made more general. If not, adding new context is an acceptable fallback option, but I feel like my instructions
 are far too verbose already, and I'm missing opportunities to 'level them up'."
+When grilling me for input (fleshing out principles, exploring options, extracting decisions), ask in batches of ≤5 questions.
 
 ## Working in the prat ecosystem (prat, prefs, optionally de)
 
