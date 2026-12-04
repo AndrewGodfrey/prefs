@@ -12,6 +12,7 @@ $dbPath = "$home/prat/auto/context/db.json"
 
 . "$home/prat/lib/agents/PlanState.ps1"
 . "$home/prat/lib/agents/agentHarnesses.ps1"
+. "$home/prat/lib/agents/sessionWorkstream.ps1"
 
 # Per-launch wall-clock cap for a branch-review launch, in seconds. Bounds a single launch itself,
 # which the run's preflight budgets (50-launch, 12-hour) do not. Sized for a slow local model
@@ -82,10 +83,6 @@ function attachEntryInfo($db) {
 
 function updateEntryInfo($entry) {
     $planState = Get-PlanState -PlanFile $entry.planFile
-    # The launch count is per-unit, stored in the db, not the plan file: it counts launches since the
-    # pointer last pointed at a different step, so a pointer move resets it and it can't outlive the
-    # unit it was counted against.
-    if ($entry.launchesFor -ne $planState.First) { $entry.launches = 0; $entry.launchesFor = $planState.First }
     $resumable = @(getSessionInfos $entry.sessionIds -harness $entry.harness).Count -gt 0
     $entry | Add-Member -NotePropertyName state -NotePropertyValue $planState.State -Force
     $entry | Add-Member -NotePropertyName nextStep -NotePropertyValue $planState.First -Force
@@ -529,12 +526,22 @@ function getFreshSessionArgs([string] $harness, $entry) {
     return ,@('--session-id', $sid)
 }
 
-# Which picker row Enter starts on. Once a launch has worked on this unit its sessions are spent —
-# the count is cleared when the pointer moves, so a non-zero one means "since this unit". The review
-# states are the exception: the session under review is the one that refined the step or did the work.
-function defaultsToFreshPicker([string] $state, [int] $launches) {
-    if ($state -in @('ready-for-user-review', 'ready-for-refined-step-review')) { return $false }
-    return $launches -gt 0
+# Whether a session's work is done, so the picker doesn't start on it: it handed its work on to a later session
+# (wrap-session), or every step it worked on has left the plan (/wrap cuts a closed step to the done file), or it was
+# superseded: the plan's state changed ($stateChanged, Set-PlanState's stamp) after the session was last active
+# ($lastActive, its log's mtime), so whatever moved the step on was another session or a hand edit. The session that
+# made a change stays unspent: its log is written after the change. Steps match by their `Step N` label, so a renamed
+# title still matches. A session with no step on record (no record, or one from before steps were recorded) is spent.
+function sessionIsSpent($record, [string[]] $stepHeadings, [string] $stateChanged = $null, $lastActive = $null) {
+    if (-not $record) { return $true }
+    if ($record.handedOff) { return $true }
+    $open = @($stepHeadings | ForEach-Object { Get-PlanStepId $_ })
+    if (-not @($record.steps | Where-Object { (Get-PlanStepId $_) -in $open }).Count) { return $true }
+    if ($stateChanged -and $lastActive) {
+        $changedUtc = [datetime]::Parse($stateChanged, [cultureinfo]::InvariantCulture, 'AdjustToUniversal, AssumeUniversal')
+        if (([datetime] $lastActive).ToUniversalTime() -lt $changedUtc) { return $true }
+    }
+    return $false
 }
 
 # Session GUIDs in the rows don't identify the plan, and openUntracked shares the bare 'Open plan'
@@ -609,7 +616,7 @@ function openProject($db, $entry, $liveSessionIds, [string] $launchKey = 'Enter'
     $widget   = newLaunchWidget $entry $db $planState.Workflow
     $freshRow = @{ kind = 'fresh'; phase = $phase; nextStep = $planState.First; widget = $widget }
 
-    # The fresh row first, sessions below it: starting on a session row (defaultsToFreshPicker) is the exception.
+    # The fresh row first, sessions below it: starting on a session row (one not spent) is the exception.
     $rows = [System.Collections.Generic.List[object]]::new()
     $rows.Add($freshRow)
     if ($offerResume -and $action.kind -eq 'resume') {
@@ -619,7 +626,13 @@ function openProject($db, $entry, $liveSessionIds, [string] $launchKey = 'Enter'
                          model = getSessionModel $entry.harness $info; widget = $widget })
         }
     }
-    $initial = if ($offerResume -and $action.kind -eq 'resume' -and -not (defaultsToFreshPicker $planState.State $entry.launches)) { 1 } else { 0 }
+    $initial = 0
+    for ($i = 1; $i -lt $rows.Count; $i++) {
+        $info = $rows[$i].info
+        if (-not (sessionIsSpent (Get-SessionRecord -SessionId $info.sid) $planState.StepHeadings $planState.StateChanged $info.lastActive)) {
+            $initial = $i; break
+        }
+    }
     resetLaunchWidget $widget $rows[$initial]
 
     $idx = pickFromList $rows { param($r) buildLaunchRowLabel $r } (getSessionPickerTitle $entry.planFile) $initial `
@@ -627,12 +640,6 @@ function openProject($db, $entry, $liveSessionIds, [string] $launchKey = 'Enter'
         { param($item) resetLaunchWidget $item.widget $item }
     if ($null -eq $idx) { return $false }
 
-    # Both paths below spend a session on this unit. The count is how the next launch knows the
-    # sessions it can offer have already worked on it — the launcher's only per-unit fact, so it
-    # lives in the db entry rather than the plan file (writing the plan would dirty a granted tree).
-    # Persist it now: the clean-resume path below returns without saving anything else.
-    $entry.launches++
-    saveDb $db $dbPath
     clearRunReport
     # A session row continues in a fresh session when C picked it, or its settings were changed (the widget
     # still holds the picked row's: a move resets it, and picking doesn't move).
@@ -893,7 +900,6 @@ function runBranchReviewRun($db, $entry, [string[]] $modelArgs) {
         $prompt        = getLaunchPrompt $phase $entry.planFile $planState.Workflow $planState.State -Headless
         $headlessArgs  = getHeadlessArgs (getHarnessDescriptor $entry.harness)
 
-        $entry.launches++
         saveDb $db $dbPath
 
         $exitCode = launchCl $entry.harness $entry.cwd $entry.planFile -Unattended @modelArgs @sessionArgs @headlessArgs $prompt
@@ -1263,8 +1269,6 @@ function openUntracked($db) {
         cwd        = normalizePath $PWD.Path
         sessionIds = @()
         harness    = getDefaultHarness
-        launches    = 0
-        launchesFor = $null
     }
     $db.Add($entry)
 
@@ -1312,8 +1316,6 @@ function registerProject($db, $orphans, $liveSessionIds, $sessionHarness = @{}) 
             cwd        = normalizePath $PWD.Path
             sessionIds = @()
             harness    = $harness
-            launches    = 0
-            launchesFor = $null
         }
         $entry | Add-Member -NotePropertyName state -NotePropertyValue (Get-PlanState -PlanFile $planFile).State
         $db.Add($entry)
@@ -1390,8 +1392,6 @@ function loadDb([string] $path) {
             cwd        = $_.cwd
             sessionIds = @($_.sessionIds | Where-Object { $_ })
             harness    = if ($_.harness) { $_.harness } else { getDefaultHarness }
-            launches    = if ($null -ne $_.launches) { [int] $_.launches } else { 0 }
-            launchesFor = $_.launchesFor
         }
     })
 }
@@ -1405,8 +1405,6 @@ function saveDb($db, [string] $path) {
             cwd      = $_.cwd
             sessionIds = @($_.sessionIds)
             harness  = if ($_.harness) { $_.harness } else { getDefaultHarness }
-            launches    = if ($null -ne $_.launches) { [int] $_.launches } else { 0 }
-            launchesFor = $_.launchesFor
         }
     })
     (ConvertTo-Json -InputObject $persisted -Depth 5) | Set-Content $path -Encoding UTF8

@@ -122,22 +122,15 @@ Describe "saveDb / loadDb round-trip" {
         (loadDb "TestDrive:\rt-harness.json")[0].harness | Should -Be 'copilot'
     }
 
-    It "round-trips the launches count and the step it was counted against" {
-        $entries = @([pscustomobject]@{planFile = "C:/plans/bar.md"; cwd = "C:/de"; sessionIds = @(); launches = 2; launchesFor = "Step 3: c"})
+    It "drops a legacy launch count on the next save" {
+        Set-Content "TestDrive:\rt-legacy-launches.json" '[{"planFile":"p.md","cwd":"C:/de","sessionIds":[],"launches":2,"launchesFor":"Step 3: c"}]'
 
-        saveDb $entries "TestDrive:\rt-launches.json"
+        $db = loadDb "TestDrive:\rt-legacy-launches.json"
+        saveDb $db "TestDrive:\rt-legacy-launches.json"
 
-        $r = (loadDb "TestDrive:\rt-launches.json")[0]
-        $r.launches    | Should -Be 2
-        $r.launchesFor | Should -Be "Step 3: c"
-    }
-
-    It "defaults a legacy entry with no launches field to a count of 0" {
-        Set-Content "TestDrive:\rt-legacy-launches.json" '[{"planFile":"p.md","cwd":"C:/de","sessionIds":[]}]'
-
-        $r = (loadDb "TestDrive:\rt-legacy-launches.json")[0]
-        $r.launches    | Should -Be 0
-        $r.launchesFor | Should -BeNullOrEmpty
+        $db[0].PSObject.Properties['launches'] | Should -BeNull
+        (Get-Content "TestDrive:\rt-legacy-launches.json" -Raw) | Should -Not -Match 'launches'
+        (loadDb "TestDrive:\rt-legacy-launches.json")[0].planFile | Should -Be 'p.md'
     }
 }
 
@@ -185,8 +178,8 @@ Describe "attachEntryInfo" {
 
     It "attaches frontmatter state; a plan without frontmatter gets null" {
         $db = @(
-            [pscustomobject]@{planFile = (newAttachPlan 'with' 'ready-for-user-review'); cwd = "C:/de"; sessionIds = @(); launches = 0; launchesFor = $null}
-            [pscustomobject]@{planFile = (newAttachPlan 'without' $null); cwd = "C:/de"; sessionIds = @(); launches = 0; launchesFor = $null}
+            [pscustomobject]@{planFile = (newAttachPlan 'with' 'ready-for-user-review'); cwd = "C:/de"; sessionIds = @()}
+            [pscustomobject]@{planFile = (newAttachPlan 'without' $null); cwd = "C:/de"; sessionIds = @()}
         )
 
         attachEntryInfo $db
@@ -198,7 +191,7 @@ Describe "attachEntryInfo" {
     It "attaches the frontmatter next-step pointer" {
         $plan = newAttachPlan 'pointer' 'ready-to-implement'
         $null = Set-PlanState -PlanFile $plan -First 'Step 1: x'
-        $db = @([pscustomobject]@{planFile = $plan; cwd = "C:/de"; sessionIds = @(); launches = 0; launchesFor = $null})
+        $db = @([pscustomobject]@{planFile = $plan; cwd = "C:/de"; sessionIds = @()})
 
         attachEntryInfo $db
 
@@ -210,8 +203,8 @@ Describe "attachEntryInfo" {
             @([pscustomobject]@{sid = 'sid-1'; lastActive = Get-Date; summary = 's'})
         } else { @() } }
         $db = @(
-            [pscustomobject]@{planFile = (newAttachPlan 'has-session' 'ready-to-implement'); cwd = "C:/de"; sessionIds = @("sid-1"); launches = 0; launchesFor = $null}
-            [pscustomobject]@{planFile = (newAttachPlan 'no-session' 'ready-to-implement'); cwd = "C:/de"; sessionIds = @(); launches = 0; launchesFor = $null}
+            [pscustomobject]@{planFile = (newAttachPlan 'has-session' 'ready-to-implement'); cwd = "C:/de"; sessionIds = @("sid-1")}
+            [pscustomobject]@{planFile = (newAttachPlan 'no-session' 'ready-to-implement'); cwd = "C:/de"; sessionIds = @()}
         )
 
         attachEntryInfo $db
@@ -224,7 +217,7 @@ Describe "attachEntryInfo" {
         Mock getSessionInfos { @([pscustomobject]@{sid = 'sid-1'; lastActive = Get-Date; summary = 's'}) }
         $path = "$script:attachRoot/ckpt.md"
         Set-Content $path @("---", "current-unit:", "  first: `"Step 1: x`"", "  state: checkpointed", "---", "# ckpt", "", "## Step 1: x")
-        $db = @([pscustomobject]@{planFile = $path; cwd = "C:/de"; sessionIds = @("sid-1"); launches = 0; launchesFor = $null})
+        $db = @([pscustomobject]@{planFile = $path; cwd = "C:/de"; sessionIds = @("sid-1")})
 
         attachEntryInfo $db
 
@@ -245,7 +238,7 @@ Describe "refreshIfChanged" {
             return $path
         }
         function newRefreshEntry([string] $path) {
-            [pscustomobject]@{planFile = $path; cwd = "C:/de"; sessionIds = @(); launches = 0; launchesFor = $null}
+            [pscustomobject]@{planFile = $path; cwd = "C:/de"; sessionIds = @()}
         }
         function newRefreshDb() {
             $db = [System.Collections.Generic.List[object]]::new()
@@ -1734,7 +1727,7 @@ Describe "openProject" {
         }
 
         function newEntry([string] $planFile, [string[]] $sessionIds = @(), [string] $harness = 'claude') {
-            return [pscustomobject]@{planFile = $planFile; cwd = "C:/de"; sessionIds = $sessionIds; harness = $harness; launches = 0; launchesFor = $null}
+            return [pscustomobject]@{planFile = $planFile; cwd = "C:/de"; sessionIds = $sessionIds; harness = $harness}
         }
 
         function newInfo([string] $sid, [datetime] $lastActive) {
@@ -1748,6 +1741,7 @@ Describe "openProject" {
         Mock clearConsole { }
         Mock Read-Host { "" }
         Mock getSessionInfos { @() }
+        Mock Get-SessionRecord { $null }   # no session has a record unless a test gives it one
         Mock tryInvokeAgentModelList { $null }
         Mock pickFromList { return 0 }   # selects the sole fresh row by default now that fresh launches route through the picker too
         $script:launched = $null
@@ -1839,13 +1833,14 @@ Describe "openProject" {
         $entry = newEntry $plan @("old-sid")
         $db    = newDb $entry
         Mock getSessionInfos { @(newInfo 'old-sid' (Get-Date)) }
+        Mock Get-SessionRecord { @{ steps = @('Step 1') } }
         $script:pickerInitial = $null
         Mock pickFromList { $script:pickerInitial = $initialSelected; return 0 }   # the fresh row, first
 
         $result = openProject $db $entry @()
 
         $result                               | Should -BeTrue
-        $script:pickerInitial                 | Should -Be 1        # no launch counted against this unit yet, so the most recent session (below the fresh row) is the default
+        $script:pickerInitial                 | Should -Be 1        # the session's step is still in the plan, so it (below the fresh row) is the default
         (Get-PlanState -PlanFile $plan).State | Should -Be 'ready-to-implement'
         $script:launched.rest                 | Should -Contain "Please do the next step in $plan"
         @($entry.sessionIds)                  | Should -Contain "old-sid"   # kept, alongside the new fresh session id
@@ -1884,16 +1879,17 @@ Describe "openProject" {
         @($entry.sessionIds)      | Should -Contain "sid-1"   # kept, alongside the new fresh session id
     }
 
-    It "default picker selection: the most recent session until a launch has worked on this unit" -TestCases @(
-        @{ Launches = 0; ExpectedInitial = 1 }   # the most recent session, below the fresh row
-        @{ Launches = 1; ExpectedInitial = 0 }   # the fresh row, first
+    It "default picker selection: the most recent session that isn't spent, else the fresh row (<case>)" -TestCases @(
+        @{ case = 'most recent unspent';         records = @{ 'sid-1' = @('Step 1'); 'sid-2' = @('Step 1') }; ExpectedInitial = 1 }
+        @{ case = 'most recent spent';           records = @{ 'sid-1' = @('Step 0'); 'sid-2' = @('Step 1') }; ExpectedInitial = 2 }
+        @{ case = 'all spent';                   records = @{ 'sid-1' = @('Step 0'); 'sid-2' = @() };         ExpectedInitial = 0 }
     ) {
-        param($Launches, $ExpectedInitial)
-        $plan  = newPlan "res-default-$Launches" 'ready-to-implement'
+        param($records, $ExpectedInitial)
+        $plan  = newPlan "res-default-$($case -replace ' ', '-')" 'ready-to-implement'
         $entry = newEntry $plan @("sid-1", "sid-2")
-        $entry.launches = $Launches
         $db    = newDb $entry
         Mock getSessionInfos { @((newInfo 'sid-1' (Get-Date)), (newInfo 'sid-2' (Get-Date))) }
+        Mock Get-SessionRecord { @{ steps = $records[$SessionId] } }
         $script:pickerInitial = $null
         Mock pickFromList { $script:pickerInitial = $initialSelected; return $null }
 
@@ -1902,7 +1898,39 @@ Describe "openProject" {
         $script:pickerInitial | Should -Be $ExpectedInitial
     }
 
-    It "counts the launch against the unit in the db entry, not the plan file" {
+    It "default picker selection in a review state: the fresh row when the sessions are spent (<state>)" -TestCases @(
+        @{ state = 'ready-for-user-review' }
+        @{ state = 'ready-for-refined-step-review' }
+    ) {
+        param($state)
+        $plan  = newPlan "res-default-review-$state" $state
+        $entry = newEntry $plan @("sid-1")
+        $db    = newDb $entry
+        Mock getSessionInfos { @(newInfo 'sid-1' (Get-Date)) }
+        Mock Get-SessionRecord { @{ steps = @('Step 0') } }
+        $script:pickerInitial = $null
+        Mock pickFromList { $script:pickerInitial = $initialSelected; return $null }
+
+        $null = openProject $db $entry @()
+
+        $script:pickerInitial | Should -Be 0
+    }
+
+    It "default picker selection: not a session that another moved the step on from (abandoned before the state change)" {
+        $plan  = newPlan 'res-default-superseded' 'ready-to-implement'   # stamps state-changed now
+        $entry = newEntry $plan @("sid-old", "sid-new")
+        $db    = newDb $entry
+        Mock getSessionInfos { @((newInfo 'sid-old' (Get-Date).AddHours(-1)), (newInfo 'sid-new' (Get-Date).AddMinutes(1))) }
+        Mock Get-SessionRecord { @{ steps = @('Step 1') } }   # both worked on the step
+        $script:pickerInitial = $null
+        Mock pickFromList { $script:pickerInitial = $initialSelected; return $null }
+
+        $null = openProject $db $entry @()
+
+        $script:pickerInitial | Should -Be 2   # sid-old (row 1) was last active before the state change
+    }
+
+    It "a fresh launch writes nothing to the plan file, and adds one session id" {
         $plan  = newPlan 'launch-count' 'ready-to-implement'
         $entry = newEntry $plan
         $db    = newDb $entry
@@ -1910,47 +1938,23 @@ Describe "openProject" {
 
         openProject $db $entry @()
 
-        $entry.launches    | Should -Be 1
-        (Get-Content $plan -Raw) | Should -Be $planBefore   # launching no longer rewrites the plan
+        (Get-Content $plan -Raw) | Should -Be $planBefore
         @($entry.sessionIds)  | Should -HaveCount 1   # one fresh session id, not one per getFreshSessionArgs call
     }
 
-    It "counts a resume too — both paths spend a session on the unit" {
-        $plan  = newPlan 'launch-count-resume' 'ready-to-implement'
+    It "a clean resume leaves the db and the plan file alone" {
+        $plan  = newPlan 'resume-save' 'ready-to-implement'
         $entry = newEntry $plan @("sid-1")
         $db    = newDb $entry
         Mock getSessionInfos { @(newInfo 'sid-1' (Get-Date)) }
         Mock pickFromList { return 1 }   # the session row
+        $planBefore = (Get-Content $plan -Raw)
 
         openProject $db $entry @()
 
-        $script:launched.rest | Should -Contain "--resume"
-        $entry.launches       | Should -Be 1
-    }
-
-    It "persists the launch count on a clean resume, so the increment outlives this process" {
-        $plan  = newPlan 'launch-count-resume-save' 'ready-to-implement'
-        $entry = newEntry $plan @("sid-1")
-        $db    = newDb $entry
-        Mock getSessionInfos { @(newInfo 'sid-1' (Get-Date)) }
-        Mock pickFromList { return 1 }   # the session row
-
-        openProject $db $entry @()
-
-        $entry.launches | Should -Be 1
-        Should -Invoke saveDb -Times 1
-    }
-
-    It "counts nothing when the picker is escaped out of" {
-        $plan  = newPlan 'launch-count-escape' 'ready-to-implement'
-        $entry = newEntry $plan
-        $db    = newDb $entry
-        Mock pickFromList { return $null }
-
-        openProject $db $entry @()
-
-        $entry.launches | Should -Be 0
-        Should -Invoke launchCl -Times 0
+        $script:launched.rest    | Should -Contain "--resume"
+        Should -Invoke saveDb -Times 0
+        (Get-Content $plan -Raw) | Should -Be $planBefore
     }
 
     It "resumes for ready-to-refine and ready-for-user-review too when sessions exist" -TestCases @(
@@ -2438,6 +2442,7 @@ Describe "openProject" {
         $info | Add-Member path 'C:/logs/sid-1.jsonl'
         Mock getSessionInfos { @($info) }
         Mock getSessionModel { 'Opus' }
+        Mock Get-SessionRecord { @{ steps = @('Step 1') } }   # unspent: the picker starts on it, the widget on its settings
         Mock tryInvokeAgentModelList { @{ claude = @{ large = @{ displayName = 'Opus'; model = 'Opus'; relativeCost = 5 } } } }
         Mock pickFromList { $items[1].continue = $true; return 1 }
 
@@ -2454,7 +2459,6 @@ Describe "openProject" {
         $newSid = $script:launched.rest[$j + 1]
         $newSid               | Should -Not -Be 'sid-1'
         @($entry.sessionIds)  | Should -Be @('sid-1', $newSid)
-        $entry.launches       | Should -Be 1
         $entry.cwd            | Should -Be (normalizePath $PWD.Path)
     }
 
@@ -2480,6 +2484,7 @@ Describe "openProject" {
         $entry = newEntry $plan @("sid-1")
         $db    = newDb $entry
         Mock getSessionInfos { @(newInfo 'sid-1' (Get-Date)) }   # no log path: the session's own model is unknown
+        Mock Get-SessionRecord { @{ steps = @('Step 1') } }      # unspent, so the picker starts on it
         Mock tryInvokeAgentModelList { @{ claude = @{ large = @{ displayName = 'Opus'; model = 'Opus'; relativeCost = 5 } } } }
         Mock getConsoleWidth { 200 }
         $realPicker = ${function:pickFromList}   # the real picker, under BeforeEach's mock
@@ -2903,7 +2908,7 @@ Describe "runBranchReviewRun" {
         }
 
         function newRunEntry([string] $planFile) {
-            return [pscustomobject]@{ planFile = $planFile; cwd = 'C:/de'; sessionIds = @(); harness = 'myharness'; launches = 0; launchesFor = $null }
+            return [pscustomobject]@{ planFile = $planFile; cwd = 'C:/de'; sessionIds = @(); harness = 'myharness' }
         }
 
         # Mimics /wrap's close: cut the step's body from the plan, then advance the pointer past it.
@@ -3509,25 +3514,66 @@ Describe "getFreshSessionArgs" {
     }
 }
 
-Describe "defaultsToFreshPicker" {
-    It "is false before any launch against this unit (the resumable sessions predate it)" {
-        defaultsToFreshPicker 'ready-to-implement' 0 | Should -BeFalse
+Describe "sessionIsSpent" {
+    BeforeAll {
+        $script:headings = @('Step 5.2: Which steps', 'Step 6: Later one')
     }
 
-    It "is true once a launch has worked on this unit" -TestCases @(
-        @{ State = 'ready-to-refine';    Launches = 1 }
-        @{ State = 'ready-to-implement'; Launches = 3 }
+    It "is not spent while a step it worked on is still in the plan, matched by its label: <case>" -TestCases @(
+        @{ case = 'same heading';     steps = @('Step 6: Later one') }
+        @{ case = 'label only';       steps = @('Step 5.2') }
+        @{ case = 'renamed, recased'; steps = @('step 6: an old title') }
+        @{ case = 'one of several';   steps = @('Step 4', 'Step 5.2') }
     ) {
-        param($State, $Launches)
-        defaultsToFreshPicker $State $Launches | Should -BeTrue
+        param($steps)
+        sessionIsSpent @{ steps = $steps } $script:headings | Should -BeFalse
     }
 
-    It "is false in the review states however many launches: the session under review is the one to resume" -TestCases @(
-        @{ State = 'ready-for-user-review' }
-        @{ State = 'ready-for-refined-step-review' }
+    It "is spent once every step it worked on has left the plan" {
+        sessionIsSpent @{ steps = @('Step 4', 'Step 5') } $script:headings | Should -BeTrue
+    }
+
+    It "is spent once handed off, even with its step still in the plan" {
+        sessionIsSpent @{ steps = @('Step 6'); handedOff = '2026-12-03T10:00:00+00:00' } $script:headings | Should -BeTrue
+    }
+
+    It "is spent with no step on record: <case>" -TestCases @(
+        @{ case = 'no record';         record = $null }
+        @{ case = 'no steps field';    record = @{ harness = 'pi' } }
     ) {
-        param($State)
-        defaultsToFreshPicker $State 4 | Should -BeFalse
+        param($record)
+        sessionIsSpent $record $script:headings | Should -BeTrue
+    }
+
+    It "is spent when the plan has no steps left" {
+        sessionIsSpent @{ steps = @('Step 6') } @() | Should -BeTrue
+    }
+
+    Context "superseded: the plan's state changed after the session was last active" {
+        BeforeAll {
+            $script:open    = @{ steps = @('Step 6') }
+            $script:changed = '2026-12-03T10:00:00Z'
+            $script:utc     = { param($s) [datetime]::Parse($s, [cultureinfo]::InvariantCulture, 'AdjustToUniversal, AssumeUniversal') }
+        }
+
+        It "is spent when last active before the change (an abandoned session, or one whose phase another finished)" {
+            sessionIsSpent $script:open $script:headings $script:changed (& $script:utc '2026-12-03T09:59:59Z') | Should -BeTrue
+        }
+
+        It "is not spent when active after it (the session that made the change, and carried on)" {
+            sessionIsSpent $script:open $script:headings $script:changed (& $script:utc '2026-12-03T10:00:01Z') | Should -BeFalse
+        }
+
+        It "compares a local lastActive in UTC" {
+            $justAfter = (& $script:utc '2026-12-03T10:00:01Z').ToLocalTime()
+
+            sessionIsSpent $script:open $script:headings $script:changed $justAfter | Should -BeFalse
+        }
+
+        It "doesn't apply without a stamp (a plan that predates it) or without a lastActive" {
+            sessionIsSpent $script:open $script:headings $null (& $script:utc '2020-01-01T00:00:00Z') | Should -BeFalse
+            sessionIsSpent $script:open $script:headings $script:changed $null | Should -BeFalse
+        }
     }
 }
 

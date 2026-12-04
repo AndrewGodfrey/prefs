@@ -10,10 +10,10 @@ Plan tracking is split across three ledgers with different owners:
 1. **Plan-file frontmatter (YAML)** — plan lifecycle state + next-step pointer. Git-synced with the plan.
    Written only by the state script (`prat/lib/agents/PlanState.ps1`, dot-sourced by pl), which the
    agent invokes at deliberate boundaries via skills such as `/wrap` and `/ready-for-user-review`, and
-   which pl itself invokes for `launches` — the model never hand-edits these keys. Under `current-unit`:
+   which pl itself invokes for `S` and `W` — the model never hand-edits these keys. Under `current-unit`:
    - `first`/`last` — the step ids the unit spans (`last` written down only when it differs);
    - `state` — lifecycle word (see table below);
-   - `launches` — the launcher's count of sessions spent on this unit;
+   - `state-changed` — when `state` or the pointer last changed (UTC), stamped by the state script itself;
 
    and alongside it, `refined` — steps *beyond* the pointer already planned to implementable detail.
 2. **Launcher db (`~/prat/auto/context/db.json`)** — machine-local session association only: which sessions
@@ -33,9 +33,9 @@ only; agents read/write the stored state.
 | Stored state                    | Display label | Enters phase   | + no resumable session | + resumable session(s)                     |
 |---------------------------------|---------------|----------------|------------------------|--------------------------------------------|
 | `ready-to-refine`               | refining      | `refine`       | fresh launch           | picker (see Default selection below)       |
-| `ready-for-refined-step-review` | refining      | `review` †     | fresh launch           | picker; always defaults to the session row |
+| `ready-for-refined-step-review` | refining      | `review` †     | fresh launch           | picker                                     |
 | `ready-to-implement`            | coding        | `implement`    | fresh launch           | picker                                     |
-| `ready-for-user-review`         | reviewing     | `review`       | fresh launch           | picker; always defaults to the session row |
+| `ready-for-user-review`         | reviewing     | `review`       | fresh launch           | picker                                     |
 
 † `implement` in `step-review` and `branch-review`: there the agent advances past that checkpoint itself, so
 the state can only mean a session refined the step and stopped before implementing it.
@@ -46,8 +46,7 @@ the state can only mean a session refined the step and stopped before implementi
 defaults to `plan` instead.
 
 `PlanState.ps1` maps the retired spellings as it reads them, so an unmigrated plan file still dispatches
-sensibly: `ready-to-plan` is `ready-to-refine`, and `checkpointed` is `ready-to-implement` with a launch
-count of 1.
+sensibly: `ready-to-plan` is `ready-to-refine`, and `checkpointed` is `ready-to-implement`.
 
 ### Workflow modes
 
@@ -56,16 +55,23 @@ The plan's `workflow` key — `tick-tock`, `step-review` or `branch-review`, abs
 the single test `endsRunAtPhaseBoundary`, which picks Enter's phase at `ready-for-refined-step-review`
 above and the wording of the `refine` prompt below), pl can also write it — see `W` below.
 
-### The launch count
+### Spent sessions
 
-The launch count is per-unit and lives on the db entry, not in the plan file: `openProject` bumps
-`launches` once the picker has chosen a row, fresh or resume alike, and it says "a pl launch has worked
-on this unit", which is what the picker's default row reads. It is stored with a `launchesFor` (the `first`
-step it was counted against), and `updateEntryInfo` resets it to 0 whenever the pointer points at a
-different step, so it can't outlive the unit it describes. Keeping it out of the plan file matters: bumping
-it there would write the plan before a branch-review launch, dirtying a granted tree and tripping
-`git_start_branch`'s clean-tree check. Its limit: a `cl` session started outside pl is invisible to it, so
-zero means "no pl launch since the pointer moved", not "no work".
+A session is spent when its work is done (`sessionIsSpent`):
+
+- it handed its work on to a later session (`handedOff` in its record, which the `wrap-session` skill writes);
+- every step it worked on (`steps` in its record) has left the plan, which is what `/wrap` does to a closed step;
+- or it was superseded: the plan's `state-changed` is later than the session's last activity (its log's
+  `lastActive`), so another session, or a hand edit through `S`, moved the step on. The session that made a change
+  stays unspent, since its log is written after the change. That covers abandoned attempts (three refining
+  sessions, approved in the third) and continuing past a phase boundary in the same session, whatever the workflow.
+  Resuming a session just to look at it bumps its log, making it unspent again.
+
+Steps match by their `Step N` label (`Get-PlanStepId`), so renaming a step's title doesn't change the answer. A
+session with no step on record is spent: a session from before steps were recorded, or one started outside pl. The
+rule reads the plan file each time, so a `/wrap` run from any session retires every session that worked on that
+step. `openProject` reads the record of each session row it shows (`Get-SessionRecord`); pl stores nothing in
+`db.json` for this.
 
 ## Main view
 
@@ -127,11 +133,9 @@ Every launch goes through the same picker (`pickFromList`), even with zero sessi
 resumable, the 3 most recently active are listed below it; older associations stay in the db, unshown. `D` never offers to resume — it's
 a way to talk, not to continue whatever a live session was doing, so its picker always shows the fresh row alone.
 
-Default selection (`defaultsToFreshPicker`): the most-recent session row until a launch has been counted
-against the current unit (the frontmatter `launches` count — see States below), and the fresh row after
-that, on the grounds that the sessions on offer have already spent themselves on this unit and the plan
-file carries the phase forward. The two review states are the exception and always start on the session
-row: the session under review is the one that refined the step or did the work. With the fresh row first,
+Default selection: the most recent session row that isn't spent (see Spent sessions above), else the fresh row,
+on the grounds that a spent session's work is in the plan file, which carries the phase forward. The review states
+need no exception: the session under review worked on a step that's still in the plan. With the fresh row first,
 starting on a session row below it reads as the exception it is.
 
 - **Resume** (Enter on a session row, its settings unchanged): the picked session's id rides
@@ -204,7 +208,7 @@ the first prompt truncated to 60 chars), else the sid.
 that ran out of context, with the widget's harness and model as shown (the session's own unless changed). Enter
 does the same once those are changed (`launchWidgetChanged`). `handleLaunchRowKey` marks the row, and
 `pickFromList` returns it. The launch is otherwise a fresh
-one (new session id, cwd refresh, launch count), never a branch-review run. Its prompt (`getContinuePrompt`) names
+one (new session id, cwd refresh), never a branch-review run. Its prompt (`getContinuePrompt`) names
 the predecessor's id, the plan and the predecessor's log, and pl passes `-ContinuedFrom` to `cl` (see "The
 session's plan" below).
 
@@ -259,7 +263,16 @@ launched without one gets its plan when its agent recognizes it (`Set-SessionFoc
 predecessor's. A fresh copilot session has no id to record it under, so there the prompt naming the predecessor is
 what gets its agent to record the link.
 
-Consumers read it from the record (`Get-SessionPlanFile`, or `sessionRecord.plan_file` in Python):
+The record also lists the plan steps the session worked on. `Invoke-AgentSession.ps1` adds the plan's pointer
+(`first`) at every launch given a plan, and an agent adds a step when its session moves on to another one
+(`Set-SessionFocus -Step`, from `update-session-focus`). The `wrap-session` skill marks the session `handedOff`.
+Together they decide whether a session is spent (see Spent sessions above).
+
+A resume can name its session by a prefix, which some harnesses resolve themselves. The record and the live scan
+both need the full id, so `Invoke-AgentSession.ps1` resolves it first, through the harness's `resolveSessionId`
+adapter (see Configuration), and the harness's command line carries the full id.
+
+Consumers read the plan from the record (`Get-SessionPlanFile`, or `sessionRecord.plan_file` in Python):
 
 - the statusline — shows the active plan;
 - skills' "the active plan" default.
@@ -312,9 +325,8 @@ until `getPreflightStopReason` (checked before spending a launch) or `getPostfli
   log is findable in the report. The 50-launch and 12-hour budgets bound the gaps *between*
   launches, never a single launch, which is what this caps (`waitLaunchProcess` + `launchCl`'s
   `-Unattended` gate);
-- the frontmatter didn't change (`planFrontmatterProgressed`, everything but `launches` — which the
-  launcher, not the agent, increments every launch): a step that wrapped moves the pointer or state,
-  a stalled one doesn't.
+- the frontmatter didn't change (`planFrontmatterProgressed`): a step that wrapped moves the pointer or
+  state, a stalled one doesn't.
 
 A commit grant that doesn't qualify (`commitGrantRefusedReason`) stops the run before it spends a
 launch, rather than launching without commit rights — the whole point of `branch-review` is the
@@ -326,8 +338,8 @@ The outcome (`newRunReport`: plan, the steps it closed, stop reason, last sessio
 `buildLauncherContext` → `renderList`) — pl's list otherwise looks unchanged after a run that quietly
 finished several steps. The steps-closed list is derived from the plan's end state: 
 `getStepsClosedByRun` diffs the plan's `StepHeadings` before and after the run.
-One slot, replacing whatever was there; dismissed by the next launch of *any* plan (cleared alongside
-the db-entry launch-count bump, once a row is picked), not by navigating the list or quitting pl.
+One slot, replacing whatever was there; dismissed by the next launch of *any* plan (cleared once a row
+is picked), not by navigating the list or quitting pl.
 `sendRunNotification` fires once for the whole run in its place —
 a headless launch suppresses the harness's own per-turn notification hook, so a run
 doesn't also fire one identical "done" notification per step.
@@ -336,8 +348,8 @@ doesn't also fire one identical "done" notification per step.
 
 After `cl` exits, pl rebuilds its context and re-enters the TUI with the exited plan re-selected. `Q`/`Esc`
 are the only real exits. Combined with accumulating `sessionIds`, this gives the instruction-reload cycle:
-quit CC → land in pl → Enter → pick the session row (↓ from the fresh row, which the launch just counted
-against the unit — see Default selection above).
+quit CC → land in pl → Enter → the session row, the default while its step is still in the plan (see Default
+selection above).
 
 A failure has to survive that re-entry to be readable, which is what `buildChildCommand`'s trailing
 `exit $LASTEXITCODE` is for: pwsh adopts that variable as its own exit code only when the
@@ -394,4 +406,6 @@ Deliberately deferred as of 2026-07; presence files carrying live session ids is
   `startedAt`/`accomplished`, or `$null` when it has no log) and `sessionModel` (`{ param($path) }` → the model it
   last ran, as `Get-AgentModelList` names it where it can, or `$null`). prat supplies Claude Code's
   (`lib/agents/claudeSessionLog.ps1`); a layer that adds a harness supplies that harness's. A harness with no
-  `sessionInfo` is still launchable, just not resumable through pl.
+  `sessionInfo` is still launchable, just not resumable through pl. A third adapter, `resolveSessionId`
+  (`{ param($ref) }` → the full id of the one session a prefix names, or `$null`), is read at launch by
+  `Invoke-AgentSession.ps1` rather than by pl (see "The session's plan").
