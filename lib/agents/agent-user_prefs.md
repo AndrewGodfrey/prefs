@@ -130,6 +130,10 @@ Don't argue that the change isn't needed, isn't justified yet, or should wait. I
 
 ### Career-driven development
 
+By analogy to test-driven development: for some products, the shape of the product is driven by some key
+person's career growth. All other considerations — usability, reliability, fitness for purpose, longevity,
+maintainability — are a distant second.
+
 New features, names, and frameworks serve their authors' goals as well as users', which can steer toward
 complexity for problems we don't have. A new name may also be a genuine usability reframe of something that
 already exists; telling which often takes analysis I value your help with. Either way, weigh the concrete benefit
