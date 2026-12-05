@@ -264,6 +264,13 @@ matters to a resume, since it picks the agent role and target repo. A fresh copi
 records neither (see "The session's plan"), so if it later attaches a plan it lists under the entry's harness, and
 isn't found when its harness differs from the entry's.
 
+A session can also relate a plan (`relatedPlans` in its record, from `Set-SessionFocus -RelatedPlan`): it does work
+that plan tracks, though its own plan is another. The picker lists the 3 most recent such sessions after the plan's
+own, marked `[related]` (`getShownSessions`). One is never Enter's target or the picker's starting row, doesn't make
+the plan live, and resumes under its own plan, since `cl`'s seeding would otherwise replace that plan with this one
+(a related session with no plan of its own resumes under this one). A hand-off from it is a fresh session on this
+plan.
+
 ### Hand off to a new session (N)
 
 `N` on a session row launches a new session that carries that one's work on: the model-change case, or a session

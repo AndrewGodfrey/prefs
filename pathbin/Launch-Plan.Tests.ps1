@@ -447,6 +447,13 @@ Describe "isLive" {
 
         isLive $entry @('rec-1') | Should -BeTrue
     }
+
+    It "doesn't count a session that only relates the plan, which would refuse the plan's launches" {
+        $entry = [pscustomobject]@{planFile = 'C:/plans/a.md'; sessionIds = @()}
+        attachSessionRecords @($entry) @{ 'rel-1' = @{ planFile = 'C:/plans/o.md'; relatedPlans = @('C:/plans/a.md') } }
+
+        isLive $entry @('rel-1') | Should -BeFalse
+    }
 }
 
 Describe "session records" {
@@ -478,6 +485,31 @@ Describe "session records" {
             $saved = Get-Content 'TestDrive:\db-records.json' -Raw
             $saved | Should -Not -Match 'rec-1'
             $saved | Should -Not -Match 'sessionRecords'
+        }
+
+        It "attaches a session whose record relates the plan apart from the plan's own, in any spelling" {
+            $a = [pscustomobject]@{planFile = 'C:/Plans/a.md'; sessionIds = @('db-1')}
+            $records = @{
+                'rel-1' = @{ planFile = 'C:/plans/other.md'; relatedPlans = @('c:\plans\A.md') }
+                'rel-2' = @{ planFile = 'C:/plans/other.md'; relatedPlans = @('C:/plans/b.md') }
+                'own-1' = @{ planFile = 'C:/plans/a.md'; relatedPlans = @('C:/plans/a.md') }
+                'db-1'  = @{ planFile = 'C:/plans/other.md'; relatedPlans = @('C:/plans/a.md') }
+            }
+
+            attachSessionRecords @($a) $records
+
+            @($a.relatedSessionRecords.Keys)                  | Should -Be @('rel-1')
+            $a.relatedSessionRecords['rel-1'].planFile       | Should -Be 'C:/plans/other.md'
+            @(getEntrySessionIds $a | Sort-Object)            | Should -Be @('db-1', 'own-1')
+        }
+
+        It "doesn't put the related sessions in db.json" {
+            $entry = [pscustomobject]@{planFile = 'C:/plans/a.md'; cwd = 'C:/de'; sessionIds = @('db-1'); harness = 'pi'}
+            attachSessionRecords @($entry) @{ 'rel-1' = @{ planFile = 'C:/plans/o.md'; relatedPlans = @('C:/plans/a.md') } }
+
+            saveDb @($entry) 'TestDrive:\db-related.json'
+
+            Get-Content 'TestDrive:\db-related.json' -Raw | Should -Not -Match 'rel-1'
         }
     }
 
@@ -581,6 +613,89 @@ Describe "session records" {
             $shown = getShownSessions $script:entry (Get-PlanState -PlanFile $script:plan)
 
             @($shown.info.sid | Sort-Object) | Should -Be @('db-1', 'rec-1')
+        }
+    }
+
+    Context "a session that relates the plan" {
+        BeforeAll {
+            $script:relRoot = ((New-Item -ItemType Directory "TestDrive:\plans-related").FullName -replace '\\', '/').TrimEnd('/')
+        }
+        BeforeEach {
+            $script:plan = "$script:relRoot/p.md"
+            Set-Content $script:plan @('# p', '', '## Step 1: x')
+            $null = Set-PlanState -PlanFile $script:plan -State 'ready-to-implement'
+            $script:logs = @{ pi = @('db-1', 'db-2', 'db-3', 'db-4'); claude = @('rel-1') }
+            Mock getSessionInfos { param($sessionIds, $harness) @($sessionIds | Where-Object { $_ -in $script:logs[$harness] } | ForEach-Object {
+                [pscustomobject]@{ sid = $_; lastActive = (Get-Date).AddMinutes(1); summary = 's'; path = "C:/logs/$_.jsonl" }
+            }) }
+            Mock getSessionModel { $null }
+            Mock tryInvokeAgentModelList { $null }
+            Mock Get-SessionRecord { $null }
+            Mock saveDb { }
+            Mock Write-Host { }
+            Mock clearConsole { }
+            Mock launchCl { $script:launched = @{harness = $harness; cwd = $cwd; planFile = $planFile; rest = @($args)}; return 0 }
+            $script:entry = [pscustomobject]@{planFile = $script:plan; cwd = 'C:/entry'; sessionIds = @('db-1'); harness = 'pi'}
+            # Its step label matches one of this plan's, which mustn't make it this plan's unspent session.
+            $script:relRecord = @{ planFile = 'C:/plans/own.md'; relatedPlans = @($script:plan); harness = 'claude'
+                                   launchCwd = 'C:/rel'; steps = @('Step 1') }
+        }
+
+        It "is shown after the plan's own sessions, marked related and spent, so Enter doesn't resume it" {
+            attachSessionRecords @($script:entry) @{ 'rel-1' = $script:relRecord }
+
+            $shown = getShownSessions $script:entry (Get-PlanState -PlanFile $script:plan)
+
+            @($shown.info.sid)      | Should -Be @('db-1', 'rel-1')
+            @($shown.related)       | Should -Be @($false, $true)
+            $shown[1].spent         | Should -BeTrue
+            (getEnterTarget $shown).kind | Should -Be 'fresh'
+        }
+
+        It "doesn't crowd out the plan's own 3 most recent sessions" {
+            $script:entry.sessionIds = @('db-1', 'db-2', 'db-3', 'db-4')
+            attachSessionRecords @($script:entry) @{ 'rel-1' = $script:relRecord }
+
+            $shown = getShownSessions $script:entry (Get-PlanState -PlanFile $script:plan)
+
+            @($shown | Where-Object { -not $_.related }).Count | Should -Be 3
+            @($shown | Where-Object related).info.sid           | Should -Be 'rel-1'
+        }
+
+        It "is labelled [related] in the picker" {
+            $info = [pscustomobject]@{ sid = 'rel-1-0000-long'; lastActive = [datetime]'2026-12-05 10:00'; summary = 'did things' }
+
+            buildLaunchRowLabel @{ kind = 'session'; info = $info; related = $true } | Should -BeLike 'rel-1-00  `[related`]  2026-12-05 10:00*'
+            buildLaunchRowLabel @{ kind = 'session'; info = $info }                  | Should -Not -BeLike '*related*'
+        }
+
+        It "resumes under its own plan, with its own harness and launch cwd" {
+            attachSessionRecords @($script:entry) @{ 'rel-1' = $script:relRecord }
+            $db = [System.Collections.Generic.List[object]]::new(); $db.Add($script:entry)
+            $planState = Get-PlanState -PlanFile $script:plan
+            $shown = getShownSessions $script:entry $planState
+            $row = newSessionRow $script:entry $shown[1].info (newLaunchWidget $script:entry $db $planState.Workflow) -Related
+
+            launchRow $db $script:entry $row 'implement' $planState | Should -BeTrue
+
+            $script:launched.planFile | Should -Be 'C:/plans/own.md'
+            $script:launched.harness  | Should -Be 'claude'
+            $script:launched.cwd      | Should -Be 'C:/rel'
+            $script:launched.rest     | Should -Contain 'rel-1'
+        }
+
+        It "resumes under this plan when its record names none of its own" {
+            $script:relRecord.Remove('planFile')
+            attachSessionRecords @($script:entry) @{ 'rel-1' = $script:relRecord }
+            $db = [System.Collections.Generic.List[object]]::new(); $db.Add($script:entry)
+            $planState = Get-PlanState -PlanFile $script:plan
+            $info = [pscustomobject]@{ sid = 'rel-1'; lastActive = (Get-Date); summary = 's' }
+            $row = newSessionRow $script:entry $info (newLaunchWidget $script:entry $db $planState.Workflow) -Related
+
+            launchRow $db $script:entry $row 'implement' $planState | Should -BeTrue
+
+            $script:launched.planFile | Should -Be $script:plan
+            $script:launched.rest     | Should -Contain 'rel-1'
         }
     }
 }

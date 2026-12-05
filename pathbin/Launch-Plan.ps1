@@ -120,21 +120,35 @@ function refreshIfChanged($db) {
 # Display-only (saveDb doesn't persist it): each entry's sessionRecords, session id → record, for the sessions pl
 # lists under its plan. Those are the db's own (pl launched them; $null for one with no record) and every session
 # whose record names the plan, wherever it was launched from. $records is Get-SessionRecords's.
+# relatedSessionRecords, likewise: the sessions whose record lists the plan among its relatedPlans (Set-SessionFocus
+# -RelatedPlan), and that aren't its own. They're kept apart, since getEntrySessionIds (the live scan, isLive) is
+# for the plan's own sessions.
 function attachSessionRecords($db, $records) {
-    $byPlan = @{}
+    $byPlan    = @{}
+    $byRelated = @{}
     foreach ($sid in $records.Keys) {
         $planFile = $records[$sid].planFile
-        if ($planFile -isnot [string] -or -not $planFile) { continue }
-        $key = (normalizePath $planFile).ToLowerInvariant()
-        if (-not $byPlan.ContainsKey($key)) { $byPlan[$key] = [System.Collections.Generic.List[string]]::new() }
-        $byPlan[$key].Add($sid)
+        if ($planFile -is [string] -and $planFile) { addToPlanIndex $byPlan $planFile $sid }
+        foreach ($related in @($records[$sid].relatedPlans)) {
+            if ($related -is [string] -and $related) { addToPlanIndex $byRelated $related $sid }
+        }
     }
     foreach ($entry in $db) {
+        $key = (normalizePath $entry.planFile).ToLowerInvariant()
         $own = @{}
         foreach ($sid in @($entry.sessionIds | Where-Object { $_ })) { $own[$sid] = $records[$sid] }
-        foreach ($sid in @($byPlan[(normalizePath $entry.planFile).ToLowerInvariant()])) { if ($sid) { $own[$sid] = $records[$sid] } }
+        foreach ($sid in @($byPlan[$key])) { if ($sid) { $own[$sid] = $records[$sid] } }
+        $related = @{}
+        foreach ($sid in @($byRelated[$key])) { if ($sid -and -not $own.ContainsKey($sid)) { $related[$sid] = $records[$sid] } }
         $entry | Add-Member -NotePropertyName sessionRecords -NotePropertyValue $own -Force
+        $entry | Add-Member -NotePropertyName relatedSessionRecords -NotePropertyValue $related -Force
     }
+}
+
+function addToPlanIndex($index, [string] $planFile, [string] $sid) {
+    $key = (normalizePath $planFile).ToLowerInvariant()
+    if (-not $index.ContainsKey($key)) { $index[$key] = [System.Collections.Generic.List[string]]::new() }
+    $index[$key].Add($sid)
 }
 
 # The sessions pl lists under the entry's plan: the db's, then those only a record names (attachSessionRecords).
@@ -147,11 +161,19 @@ function getEntrySessionIds($entry) {
     return $ids.ToArray()
 }
 
-# A listed session's record: the attached one, else read now, for a session added since the attach.
+# A listed session's record: the attached one (its own or a related session's), else read now, for a session added
+# since the attach.
 function getEntrySessionRecord($entry, [string] $sid) {
-    $attached = $entry.sessionRecords
-    if ($null -ne $attached -and $attached.ContainsKey($sid)) { return $attached[$sid] }
+    foreach ($attached in $entry.sessionRecords, $entry.relatedSessionRecords) {
+        if ($null -ne $attached -and $attached.ContainsKey($sid)) { return $attached[$sid] }
+    }
     return Get-SessionRecord -SessionId $sid
+}
+
+# The sessions listed under the entry's plan as related (attachSessionRecords), less any that became its own since.
+function getRelatedSessionIds($entry) {
+    $own = getEntrySessionIds $entry
+    return @(@($entry.relatedSessionRecords.Keys) | Where-Object { $_ -and $_ -notin $own })
 }
 
 # The harness a session runs in: its record's (Invoke-AgentSession.ps1 seeds it), else the entry's, for a session
@@ -681,22 +703,35 @@ function sessionIsSpent($record, [string[]] $stepHeadings, [string] $stateChange
     return $false
 }
 
-# The sessions a plan's launch offers (the 3 most recently active; older ones stay listed, unshown), each with
-# whether it's spent. Each is looked up through its own harness's adapter. Most recent first.
+# The sessions a plan's launch offers: the 3 most recently active of its own (older ones stay listed, unshown), each
+# with whether it's spent, then the 3 most recent related sessions (getRelatedSessionIds), marked `related` and
+# always spent: one is the user's to pick, never Enter's, and sessionIsSpent can't judge it, since its steps are its
+# own plan's and a step label like `Step 2` names no plan. Each is looked up through its own harness's adapter.
+# Most recent first within each group.
 function getShownSessions($entry, $planState) {
+    $own     = getRecentSessionInfos $entry (getEntrySessionIds $entry)
+    $related = getRecentSessionInfos $entry (getRelatedSessionIds $entry)
+    # The leading comma keeps an empty result an empty array, rather than unrolling to $null.
+    return ,@(
+        foreach ($info in $own) {
+            $record = getEntrySessionRecord $entry $info.sid
+            @{ info = $info; related = $false
+               spent = (sessionIsSpent $record $planState.StepHeadings $planState.StateChanged $info.lastActive) }
+        }
+        foreach ($info in $related) { @{ info = $info; related = $true; spent = $true } }
+    )
+}
+
+# The 3 most recently active of $sids that their harness's adapter finds, most recent first.
+function getRecentSessionInfos($entry, $sids) {
     $byHarness = [ordered]@{}
-    foreach ($sid in (getEntrySessionIds $entry)) {
+    foreach ($sid in $sids) {
         $harness = getSessionHarness $entry $sid
         if (-not $byHarness.Contains("$harness")) { $byHarness["$harness"] = [System.Collections.Generic.List[string]]::new() }
         $byHarness["$harness"].Add($sid)
     }
     $infos = @(foreach ($harness in $byHarness.Keys) { getSessionInfos $byHarness[$harness] -harness $harness })
-    $infos = @($infos | Sort-Object lastActive -Descending | Select-Object -First 3)
-    # The leading comma keeps an empty result an empty array, rather than unrolling to $null.
-    return ,@(foreach ($info in $infos) {
-        $record = getEntrySessionRecord $entry $info.sid
-        @{ info = $info; spent = (sessionIsSpent $record $planState.StepHeadings $planState.StateChanged $info.lastActive) }
-    })
+    return @($infos | Sort-Object lastActive -Descending | Select-Object -First 3)
 }
 
 # Pure: what Enter on the main screen does, given the shown sessions (getShownSessions). No unspent session: launch
@@ -711,11 +746,12 @@ function getEnterTarget($sessions) {
 }
 
 # A session row, for the picker or the main screen's Enter. It carries the session's own harness and launch cwd (from
-# its record) and model (from its log), which the launch widget starts on and a resume launches with.
-function newSessionRow($entry, $info, $widget) {
+# its record) and model (from its log), which the launch widget starts on and a resume launches with. -Related: a
+# session that relates the plan (getShownSessions), which resumes under its own plan.
+function newSessionRow($entry, $info, $widget, [switch] $Related) {
     $harness = getSessionHarness $entry $info.sid
     return @{ kind = 'session'; info = $info; harness = $harness; cwd = (getSessionCwd $entry $info.sid)
-              model = getSessionModel $harness $info; widget = $widget }
+              model = getSessionModel $harness $info; widget = $widget; related = [bool] $Related }
 }
 
 # Session GUIDs in the rows don't identify the plan, and openUntracked shares the bare 'Open plan'
@@ -749,7 +785,8 @@ function buildLaunchRowLabel($row) {
         $text = (($text -split '\s+') -join ' ')
         $when = "$($row.info.lastActive.ToString('yyyy-MM-dd HH:mm'))"
         if ($row.info.startedAt) { $when = "$($row.info.startedAt.ToString('yyyy-MM-dd HH:mm')) → $when" }
-        return "$(getShortId $row.info.sid)  $when  $text"
+        $marker = if ($row.related) { '[related]  ' } else { '' }
+        return "$(getShortId $row.info.sid)  $marker$when  $text"
     }
     $label = "(start fresh session)   $($row.phase)"
     if ($row.nextStep) { $label += "   $($row.nextStep)" }
@@ -787,7 +824,7 @@ function openProject($db, $entry, $liveSessionIds, [string] $launchKey = 'Enter'
     # The fresh row first, sessions below it: starting on a session row (one not spent) is the exception.
     $rows = [System.Collections.Generic.List[object]]::new()
     $rows.Add($freshRow)
-    foreach ($s in $shown) { $rows.Add((newSessionRow $entry $s.info $widget)) }
+    foreach ($s in $shown) { $rows.Add((newSessionRow $entry $s.info $widget -Related:$s.related)) }
     $initial = 0
     for ($i = 0; $i -lt $shown.Count; $i++) {
         if (-not $shown[$i].spent) { $initial = $i + 1; break }
@@ -853,7 +890,11 @@ function launchRow($db, $entry, $row, [string] $phase, $planState) {
         $picked     = $row.info
         $resumeArgs = getResumeArgs $row.harness $picked.sid
         $launchedAt = Get-Date
-        $exitCode   = launchCl $row.harness $row.cwd $entry.planFile @resumeArgs
+        # A related session's own plan, which cl's seeding would otherwise overwrite with this one; this one when
+        # it has none.
+        $resumePlan = if ($row.related) { (getEntrySessionRecord $entry $picked.sid).planFile }
+        if (-not $resumePlan) { $resumePlan = $entry.planFile }
+        $exitCode   = launchCl $row.harness $row.cwd $resumePlan @resumeArgs
         if ($exitCode -ne 0) {
             # No console clear: the harness printed why it failed, and that is the useful part.
             if (resumeWasRefused $entry $picked.sid $launchedAt) {
