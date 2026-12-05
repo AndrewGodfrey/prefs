@@ -17,14 +17,15 @@ Plan tracking is split across three ledgers with different owners:
 
    and alongside it, `refined` — steps *beyond* the pointer already planned to implementable detail.
 2. **Launcher db (`~/prat/auto/context/db.json`)** — machine-local session association only: which sessions
-   belong to which plan, plus a launch cwd and harness. Maintained entirely by the launcher.
+   pl launched for which plan, plus a launch cwd and harness. Maintained entirely by the launcher. pl also lists
+   the sessions whose record names the plan (see "Which sessions pl lists").
 3. **User agreement ledger** — never in the plan file. Step granularity: the move to `_done.md` (via
    `/wrap`, which only runs on user approval). Hunk granularity: the user's git staging area. Checkboxes in
    the plan file are agent claims, never user agreement.
 
 ## States and Enter dispatch
 
-Session existence is inferred (db `sessionIds` × resumable session files), never stored. The "Display
+Session existence is inferred (the plan's listed sessions × resumable session files), never stored. The "Display
 label" column is the word shown in the TUI (`displayState`/`Get-PlanStageLabel`, in
 `prat/lib/agents/PlanState.ps1`) — a separate, shorter vocabulary from the stored state, meant for humans
 only; agents read/write the stored state.
@@ -73,8 +74,8 @@ A session is spent when its work is done (`sessionIsSpent`):
 Steps match by their `Step N` label (`Get-PlanStepId`), so renaming a step's title doesn't change the answer. A
 session with no step on record is spent: a session from before steps were recorded, or one started outside pl. The
 rule reads the plan file each time, so a `/wrap` run from any session retires every session that worked on that
-step. `getShownSessions` reads the record of each session it shows (`Get-SessionRecord`); pl stores nothing in
-`db.json` for this.
+step. `getShownSessions` takes each shown session's record from the ones pl read at startup (see "Which sessions pl
+lists"); pl stores nothing in `db.json` for this.
 
 ## Main view
 
@@ -215,8 +216,8 @@ else `<default>`. Moving to another row discards a change, so returning to a ses
   the harness alone.
 - **Harness** — `H`. Cycles the picker-keyed harnesses (the same set the main list's `H` offers), with that
   harness's model list. On the fresh row it writes the db entry, so later launches use it too. On a session row
-  it's for this launch only: the entry's harness decides whose session store pl lists, so a hand-off to
-  another harness isn't offered later (a known gap: pl lists one harness's sessions per plan).
+  it's for this launch only, since the entry's harness is what the fresh row starts on. The hand-off's own record
+  names its harness, so pl lists it under the plan afterwards.
 - **Workflow** — `W`. Cycles `tick-tock` → `step-review` → `branch-review` (wraps), and writes immediately through
   `Set-PlanState`; the launch's prompt and branch-review dispatch use the new value. Cycling into `branch-review`
   runs the commit-grant prompt (`setCommitGrant`), the same flow the main list's `W` uses. The main-list `W`
@@ -247,6 +248,21 @@ otherwise the row shows `<last>` alone.
 The text is the session's closing statement (`accomplished`), newlines collapsed so the row stays one line,
 where the adapter reports one; otherwise its `summary` (each adapter's own: e.g. Claude Code's index summary, or
 the first prompt truncated to 60 chars), else the sid.
+
+#### Which sessions pl lists
+
+A plan's sessions are its db entry's `sessionIds` (the ones pl launched) plus every session whose record names the
+plan (`planFile`), however it was launched (`getEntrySessionIds`). pl reads every record once at startup
+(`Get-SessionRecords`, attached to each entry by `attachSessionRecords`), again when a plan file changes, and for
+a plan opened with `O`. A live session whose record names a plan makes that plan live, so it's no orphan.
+`db.json` doesn't gain the record-only sessions. A plan with no db entry doesn't join the main list just because
+a record names it; `O` opens it with its sessions.
+
+Each session is looked up, resumed and shown with its own harness and launch cwd: its record's `harness` and
+`launchCwd` (`getSessionHarness`, `getSessionCwd`), else the entry's for a session whose record lacks them. The cwd
+matters to a resume, since it picks the agent role and target repo. A fresh copilot session launched outside pl
+records neither (see "The session's plan"), so if it later attaches a plan it lists under the entry's harness, and
+isn't found when its harness differs from the entry's.
 
 ### Hand off to a new session (N)
 
@@ -303,8 +319,11 @@ relies on this: deleting the plan file is how a finished plan leaves the launche
 ## The session's plan
 
 Every launch, fresh and resume, passes the plan to `cl` as `-PlanFile` (`launchCl`). `Invoke-AgentSession.ps1`
-writes it, with the harness, into the session's record (prat's `lib/agents/sessionRecord`), keyed by the
-`--session-id`/`--resume` id on the command line, so a later resume without pl still finds the plan. A session
+writes it, with the harness and the cwd `cl` ran in (`launchCwd`), into the session's record (prat's
+`lib/agents/sessionRecord`), keyed by the `--session-id`/`--resume` id on the command line, so a later resume
+without pl still finds the plan. A launch with no id on the command line (a bare `cl`) gets one first when its
+harness takes `--session-id` (`acceptsSessionId` in the harness registry); otherwise (a fresh copilot launch) it
+seeds nothing. A harness may also seed its own record, for launches that don't go through `cl`. A session
 launched without one gets its plan when its agent recognizes it (`Set-SessionFocus`, from the
 `update-session-focus` skill). A session started to continue another copies that one's plan and workstream id
 (`Set-SessionFocus -ContinuedFrom`), and its record's `continuedFrom` names the predecessor. pl's `N` (hand off) has

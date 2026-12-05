@@ -37,6 +37,8 @@ function main {
 
 function buildLauncherContext {
     $db = loadLauncherDb $dbPath
+    # Before the live scan: a live session whose record names a plan makes that plan live.
+    attachSessionRecords $db (Get-SessionRecords)
 
     # For tracking, we arrange for the session id to be on the harness's command line.
     $liveSessionIds = [System.Collections.Generic.HashSet[string]]::new()
@@ -99,19 +101,72 @@ function updateEntryInfo($entry) {
 # Get-Item per entry (≈0.2 ms, versus ≈15 ms for the Get-PlanState parse updateEntryInfo runs, which
 # also reads each row's session logs), so runLauncher can call it on every idle tick. Returns whether
 # anything changed. The first call initializes every _mt without flagging a change — the initial
-# render already reflects the context buildLauncherContext just read.
+# render already reflects the context buildLauncherContext just read. A change re-reads the session records
+# first: whatever changed the plan may have written one too (wrap-session's handedOff, a step).
 function refreshIfChanged($db) {
-    $changed = $false
+    $touched = [System.Collections.Generic.List[object]]::new()
     foreach ($entry in $db) {
         $item = Get-Item -LiteralPath $entry.planFile -ErrorAction Ignore
         if (-not $item) { continue }
-        if ($entry.PSObject.Properties['_mt'] -and $entry._mt -ne $item.LastWriteTime) {
-            updateEntryInfo $entry
-            $changed = $true
-        }
+        if ($entry.PSObject.Properties['_mt'] -and $entry._mt -ne $item.LastWriteTime) { $touched.Add($entry) }
         $entry | Add-Member -NotePropertyName _mt -NotePropertyValue $item.LastWriteTime -Force
     }
-    return $changed
+    if (-not $touched.Count) { return $false }
+    attachSessionRecords $db (Get-SessionRecords)
+    foreach ($entry in $touched) { updateEntryInfo $entry }
+    return $true
+}
+
+# Display-only (saveDb doesn't persist it): each entry's sessionRecords, session id → record, for the sessions pl
+# lists under its plan. Those are the db's own (pl launched them; $null for one with no record) and every session
+# whose record names the plan, wherever it was launched from. $records is Get-SessionRecords's.
+function attachSessionRecords($db, $records) {
+    $byPlan = @{}
+    foreach ($sid in $records.Keys) {
+        $planFile = $records[$sid].planFile
+        if ($planFile -isnot [string] -or -not $planFile) { continue }
+        $key = (normalizePath $planFile).ToLowerInvariant()
+        if (-not $byPlan.ContainsKey($key)) { $byPlan[$key] = [System.Collections.Generic.List[string]]::new() }
+        $byPlan[$key].Add($sid)
+    }
+    foreach ($entry in $db) {
+        $own = @{}
+        foreach ($sid in @($entry.sessionIds | Where-Object { $_ })) { $own[$sid] = $records[$sid] }
+        foreach ($sid in @($byPlan[(normalizePath $entry.planFile).ToLowerInvariant()])) { if ($sid) { $own[$sid] = $records[$sid] } }
+        $entry | Add-Member -NotePropertyName sessionRecords -NotePropertyValue $own -Force
+    }
+}
+
+# The sessions pl lists under the entry's plan: the db's, then those only a record names (attachSessionRecords).
+# The db's are read afresh, since a launch adds to them after the attach (getFreshSessionArgs).
+function getEntrySessionIds($entry) {
+    $ids = [System.Collections.Generic.List[string]]::new()
+    foreach ($sid in @($entry.sessionIds) + @($entry.sessionRecords.Keys)) {
+        if ($sid -and -not $ids.Contains($sid)) { $ids.Add($sid) }
+    }
+    return $ids.ToArray()
+}
+
+# A listed session's record: the attached one, else read now, for a session added since the attach.
+function getEntrySessionRecord($entry, [string] $sid) {
+    $attached = $entry.sessionRecords
+    if ($null -ne $attached -and $attached.ContainsKey($sid)) { return $attached[$sid] }
+    return Get-SessionRecord -SessionId $sid
+}
+
+# The harness a session runs in: its record's (Invoke-AgentSession.ps1 seeds it), else the entry's, for a session
+# whose record doesn't say (a bare launch's, or one from before records).
+function getSessionHarness($entry, [string] $sid) {
+    $harness = (getEntrySessionRecord $entry $sid).harness
+    if ($harness) { return $harness }
+    return $entry.harness
+}
+
+# Where a session's resume launches from: its record's launchCwd (Invoke-AgentSession.ps1 seeds it), else the entry's.
+function getSessionCwd($entry, [string] $sid) {
+    $cwd = (getEntrySessionRecord $entry $sid).launchCwd
+    if ($cwd) { return $cwd }
+    return $entry.cwd
 }
 
 # --- TUI ---
@@ -626,13 +681,20 @@ function sessionIsSpent($record, [string[]] $stepHeadings, [string] $stateChange
     return $false
 }
 
-# The sessions a plan's launch offers (the 3 most recently active; older ones stay in the db, unshown), each with
-# whether it's spent. Most recent first.
+# The sessions a plan's launch offers (the 3 most recently active; older ones stay listed, unshown), each with
+# whether it's spent. Each is looked up through its own harness's adapter. Most recent first.
 function getShownSessions($entry, $planState) {
-    $infos = @(getSessionInfos $entry.sessionIds -harness $entry.harness | Select-Object -First 3)
+    $byHarness = [ordered]@{}
+    foreach ($sid in (getEntrySessionIds $entry)) {
+        $harness = getSessionHarness $entry $sid
+        if (-not $byHarness.Contains("$harness")) { $byHarness["$harness"] = [System.Collections.Generic.List[string]]::new() }
+        $byHarness["$harness"].Add($sid)
+    }
+    $infos = @(foreach ($harness in $byHarness.Keys) { getSessionInfos $byHarness[$harness] -harness $harness })
+    $infos = @($infos | Sort-Object lastActive -Descending | Select-Object -First 3)
     # The leading comma keeps an empty result an empty array, rather than unrolling to $null.
     return ,@(foreach ($info in $infos) {
-        $record = Get-SessionRecord -SessionId $info.sid
+        $record = getEntrySessionRecord $entry $info.sid
         @{ info = $info; spent = (sessionIsSpent $record $planState.StepHeadings $planState.StateChanged $info.lastActive) }
     })
 }
@@ -648,10 +710,12 @@ function getEnterTarget($sessions) {
     }
 }
 
-# A session row, for the picker or the main screen's Enter. It carries the session's own harness and model (read from
-# its log), which the launch widget starts on.
+# A session row, for the picker or the main screen's Enter. It carries the session's own harness and launch cwd (from
+# its record) and model (from its log), which the launch widget starts on and a resume launches with.
 function newSessionRow($entry, $info, $widget) {
-    return @{ kind = 'session'; info = $info; harness = $entry.harness; model = getSessionModel $entry.harness $info; widget = $widget }
+    $harness = getSessionHarness $entry $info.sid
+    return @{ kind = 'session'; info = $info; harness = $harness; cwd = (getSessionCwd $entry $info.sid)
+              model = getSessionModel $harness $info; widget = $widget }
 }
 
 # Session GUIDs in the rows don't identify the plan, and openUntracked shares the bare 'Open plan'
@@ -668,7 +732,7 @@ function getSessionPickerTitle([string] $planFile) {
 # non-zero too, and that is the one most worth resuming again. A refused resume never writes to the
 # session log, so the log's last-active time against the launch instant is the discriminator.
 function resumeWasRefused($entry, [string] $sid, [datetime] $launchedAt) {
-    $info = @(getSessionInfos @($sid) -harness $entry.harness) | Select-Object -First 1
+    $info = @(getSessionInfos @($sid) -harness (getSessionHarness $entry $sid)) | Select-Object -First 1
     if (-not $info) { return $true }
     return $info.lastActive -le $launchedAt
 }
@@ -787,9 +851,9 @@ function launchRow($db, $entry, $row, [string] $phase, $planState) {
     $predecessor = if ($row.kind -eq 'session' -and ($row.handOff -or (launchWidgetChanged $widget))) { $row.info } else { $null }
     if ($row.kind -eq 'session' -and -not $predecessor) {
         $picked     = $row.info
-        $resumeArgs = getResumeArgs $entry.harness $picked.sid
+        $resumeArgs = getResumeArgs $row.harness $picked.sid
         $launchedAt = Get-Date
-        $exitCode   = launchCl $entry.harness $entry.cwd $entry.planFile @resumeArgs
+        $exitCode   = launchCl $row.harness $row.cwd $entry.planFile @resumeArgs
         if ($exitCode -ne 0) {
             # No console clear: the harness printed why it failed, and that is the useful part.
             if (resumeWasRefused $entry $picked.sid $launchedAt) {
@@ -1413,6 +1477,7 @@ function openUntracked($db) {
         sessionIds = @()
         harness    = getDefaultHarness
     }
+    attachSessionRecords @($entry) (Get-SessionRecords)
     $db.Add($entry)
 
     clearConsole
@@ -1603,7 +1668,7 @@ function getLiveSessionRecords([string] $harness, [string] $processName, [string
 function resolveHarnessSessions($entries, $records, $liveSessionIds, $orphans, $sessionHarness, [bool] $allowCwdMatch) {
     $sidMap = @{}
     foreach ($entry in $entries) {
-        foreach ($sid in $entry.sessionIds) { $sidMap[$sid] = $entry }
+        foreach ($sid in (getEntrySessionIds $entry)) { $sidMap[$sid] = $entry }
     }
 
     $unmatched = [System.Collections.Generic.List[object]]::new()
@@ -1820,7 +1885,7 @@ function advanceWidgetField($widget, [string] $field, [int] $direction) {
 # pickFromList's $onKey for the launch picker. ←/→ cycle the widget's model; H its harness, with that harness's
 # model list; W the plan's workflow (a plan-file write, prompting the commit grant on the transition into
 # branch-review). On the fresh row H also writes the entry's harness; on a session row it's for this launch only,
-# since entry.harness decides whose session store pl lists. N on a session row picks it to hand off to a new
+# since the entry's harness is what the fresh row starts on. N on a session row picks it to hand off to a new
 # session with the shown settings (see launchRow). The phase doesn't cycle here — Enter/P/D are separate keys on
 # the outer list, chosen before the picker opens.
 function handleLaunchRowKey($row, $key) {
@@ -1861,7 +1926,7 @@ function getModelArgs([string] $model) {
 }
 
 function isLive($entry, $liveSessionIds) {
-    foreach ($sid in $entry.sessionIds) {
+    foreach ($sid in (getEntrySessionIds $entry)) {
         if ($sid -in $liveSessionIds) { return $true }
     }
     return $false

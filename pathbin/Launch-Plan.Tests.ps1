@@ -257,6 +257,7 @@ Describe "refreshIfChanged" {
     }
 
     BeforeEach {
+        Mock Get-SessionRecords { @{} }
         function newRefreshPlan([string] $name) {
             $path = "$script:rfRoot/$name.md"
             Set-Content $path "# $name"
@@ -328,11 +329,26 @@ Describe "refreshIfChanged" {
         $db[1].state | Should -Be 'ready-to-implement'   # refreshed
         $db[0].state | Should -Be 'ready-to-refine'      # untouched, unchanged
     }
+    It "re-reads the session records when a plan changed, before updating its entry" {
+        Mock updateEntryInfo { $script:recordsWhenUpdated = $entry.sessionRecords }
+        Mock Get-SessionRecords { @{ 'rec-1' = @{ planFile = $b; handedOff = 'now' } } }
+        $a = newRefreshPlan 'a'; $b = newRefreshPlan 'b'
+        $db = newRefreshDb $a $b
+        refreshIfChanged $db | Out-Null
+        Should -Invoke Get-SessionRecords -Times 0
+
+        (Get-Item $b).LastWriteTime = (Get-Date).AddSeconds(60)
+        refreshIfChanged $db | Should -BeTrue
+
+        Should -Invoke Get-SessionRecords -Times 1 -Exactly
+        $script:recordsWhenUpdated['rec-1'].handedOff | Should -Be 'now'
+    }
 }
 
 Describe "buildLauncherContext" {
     It "includes the last run's report" {
         Mock loadLauncherDb { [System.Collections.Generic.List[object]]::new() }
+        Mock Get-SessionRecords { @{} }
         Mock saveDb { }
         Mock attachEntryInfo { }
         Mock getHarnessDescriptors { @() }
@@ -341,6 +357,24 @@ Describe "buildLauncherContext" {
         Mock readRunReport { [pscustomobject]@{ stepsClosed = @('Step 1: a','Step 2: b') } }
 
         @((buildLauncherContext).runReport.stepsClosed) | Should -Be @('Step 1: a','Step 2: b')
+    }
+    It "attaches the session records before the live scan, so a live record-only session makes its plan live" {
+        $entry = [pscustomobject]@{planFile = 'C:/plans/a.md'; cwd = 'C:/de'; sessionIds = @(); harness = 'pi'}
+        Mock loadLauncherDb { $db = [System.Collections.Generic.List[object]]::new(); $db.Add($entry); ,$db }
+        Mock Get-SessionRecords { @{ 'rec-1' = @{ planFile = 'C:/plans/a.md' } } }
+        Mock saveDb { }
+        Mock attachEntryInfo { }
+        Mock getHarnessDescriptors { @(@{ name = 'pi'; liveProcessName = 'python.exe' }) }
+        Mock getLiveSessionRecords { ,@(@{ session_id = 'rec-1'; cwd = $null; harness = 'pi' }) }
+        Mock getPlansDir { 'C:/plans' }
+        Mock getSyncPath { @{ path = $null; notice = $null } }
+        Mock readRunReport { $null }
+
+        $ctx = buildLauncherContext
+
+        $ctx.liveSessionIds        | Should -Contain 'rec-1'
+        $ctx.orphans               | Should -Not -Contain 'rec-1'
+        isLive $ctx.db[0] $ctx.liveSessionIds | Should -BeTrue
     }
 }
 
@@ -406,6 +440,148 @@ Describe "isLive" {
     It "returns false when live set is empty" {
         $entry = [pscustomobject]@{sessionIds = @("abc-123")}
         isLive $entry @() | Should -BeFalse
+    }
+    It "counts a session whose record names the plan, though the db doesn't list it" {
+        $entry = [pscustomobject]@{planFile = 'C:/plans/a.md'; sessionIds = @()}
+        attachSessionRecords @($entry) @{ 'rec-1' = @{ planFile = 'C:/plans/a.md' } }
+
+        isLive $entry @('rec-1') | Should -BeTrue
+    }
+}
+
+Describe "session records" {
+    Context "attachSessionRecords" {
+        It "lists the db's sessions and every session whose record names the plan, in any spelling" {
+            $a = [pscustomobject]@{planFile = 'C:/Plans/a.md'; sessionIds = @('db-1', 'db-2')}
+            $b = [pscustomobject]@{planFile = 'C:/plans/b.md'; sessionIds = @()}
+            $records = @{
+                'db-1'  = @{ harness = 'pi' }
+                'rec-1' = @{ planFile = 'c:\plans\A.md'; harness = 'claude' }
+                'rec-2' = @{ planFile = 'C:/plans/other.md' }
+                'rec-3' = @{ harness = 'pi' }
+            }
+
+            attachSessionRecords @($a, $b) $records
+
+            @($a.sessionRecords.Keys | Sort-Object) | Should -Be @('db-1', 'db-2', 'rec-1')
+            $a.sessionRecords['db-1'].harness       | Should -Be 'pi'
+            $a.sessionRecords['db-2']               | Should -BeNullOrEmpty
+            $b.sessionRecords.Count                 | Should -Be 0
+        }
+
+        It "doesn't put the record's sessions in db.json" {
+            $entry = [pscustomobject]@{planFile = 'C:/plans/a.md'; cwd = 'C:/de'; sessionIds = @('db-1'); harness = 'pi'}
+            attachSessionRecords @($entry) @{ 'rec-1' = @{ planFile = 'C:/plans/a.md' } }
+
+            saveDb @($entry) 'TestDrive:\db-records.json'
+
+            $saved = Get-Content 'TestDrive:\db-records.json' -Raw
+            $saved | Should -Not -Match 'rec-1'
+            $saved | Should -Not -Match 'sessionRecords'
+        }
+    }
+
+    Context "getEntrySessionIds" {
+        It "is the db's sessions, then the record-only ones, including one the db gained since the attach" {
+            $entry = [pscustomobject]@{planFile = 'C:/plans/a.md'; sessionIds = @('db-1')}
+            attachSessionRecords @($entry) @{ 'rec-1' = @{ planFile = 'C:/plans/a.md' } }
+            $entry.sessionIds = @($entry.sessionIds) + @('new-1')
+
+            @(getEntrySessionIds $entry) | Should -Be @('db-1', 'new-1', 'rec-1')
+        }
+
+        It "is the db's sessions for an entry with none attached" {
+            @(getEntrySessionIds ([pscustomobject]@{sessionIds = @('db-1', '')})) | Should -Be @('db-1')
+        }
+    }
+
+    Context "getSessionHarness and getSessionCwd" {
+        BeforeEach {
+            $entry = [pscustomobject]@{planFile = 'C:/plans/a.md'; cwd = 'C:/entry'; sessionIds = @('db-1', 'db-2'); harness = 'pi'}
+            attachSessionRecords @($entry) @{
+                'db-1'  = @{ harness = 'claude'; launchCwd = 'C:/launched' }
+                'rec-1' = @{ planFile = 'C:/plans/a.md'; harness = 'copilot' }
+            }
+            Mock Get-SessionRecord { if ($SessionId -eq 'new-1') { @{ harness = 'copilot'; launchCwd = 'C:/new' } } }
+        }
+
+        It "are the record's" {
+            getSessionHarness $entry 'db-1' | Should -Be 'claude'
+            getSessionCwd     $entry 'db-1' | Should -Be 'C:/launched'
+        }
+
+        It "are the entry's for a session whose record lacks them, or that has none" {
+            getSessionHarness $entry 'db-2'  | Should -Be 'pi'
+            getSessionCwd     $entry 'db-2'  | Should -Be 'C:/entry'
+            getSessionCwd     $entry 'rec-1' | Should -Be 'C:/entry'
+            Should -Invoke Get-SessionRecord -Times 0
+        }
+
+        It "read the record directly for a session added since the attach" {
+            getSessionHarness $entry 'new-1' | Should -Be 'copilot'
+            getSessionCwd     $entry 'new-1' | Should -Be 'C:/new'
+        }
+    }
+
+    Context "the sessions a plan's launch offers" {
+        BeforeAll {
+            $script:srRoot = ((New-Item -ItemType Directory "TestDrive:\plans-records").FullName -replace '\\', '/').TrimEnd('/')
+        }
+        BeforeEach {
+            $script:plan = "$script:srRoot/p.md"
+            Set-Content $script:plan @('# p', '', '## Step 1: x')
+            $null = Set-PlanState -PlanFile $script:plan -State 'ready-to-implement'
+            # Each harness's adapter finds only its own sessions' logs.
+            $script:logs = @{ pi = @('db-1'); claude = @('rec-1') }
+            Mock getSessionInfos { param($sessionIds, $harness) @($sessionIds | Where-Object { $_ -in $script:logs[$harness] } | ForEach-Object {
+                [pscustomobject]@{ sid = $_; lastActive = (Get-Date).AddMinutes(1); summary = 's'; path = "C:/logs/$_.jsonl" }
+            }) }
+            Mock getSessionModel { $null }
+            Mock tryInvokeAgentModelList { $null }
+            Mock Get-SessionRecord { $null }
+            Mock saveDb { }
+            Mock Write-Host { }
+            Mock clearConsole { }
+            Mock launchCl { $script:launched = @{harness = $harness; cwd = $cwd; rest = @($args)}; return 0 }
+            $script:entry = [pscustomobject]@{planFile = $script:plan; cwd = 'C:/entry'; sessionIds = @('db-1'); harness = 'pi'}
+        }
+
+        It "looks each session up through its own harness, a record-only one included" {
+            attachSessionRecords @($script:entry) @{
+                'db-1'  = @{ steps = @('Step 1') }
+                'rec-1' = @{ planFile = $script:plan; harness = 'claude'; launchCwd = 'C:/rec'; steps = @('Step 1') }
+            }
+
+            $shown = getShownSessions $script:entry (Get-PlanState -PlanFile $script:plan)
+
+            @($shown.info.sid | Sort-Object) | Should -Be @('db-1', 'rec-1')
+            @($shown | Where-Object { -not $_.spent }).Count | Should -Be 2
+        }
+
+        It "resumes a record-only session with its own harness, in its own launch cwd" {
+            attachSessionRecords @($script:entry) @{
+                'rec-1' = @{ planFile = $script:plan; harness = 'claude'; launchCwd = 'C:/rec'; steps = @('Step 1') }
+            }
+            $db = [System.Collections.Generic.List[object]]::new(); $db.Add($script:entry)
+            attachEntryInfo $db
+
+            $script:entry.enterKind        | Should -Be 'resume'
+            $script:entry.enterRow.harness | Should -Be 'claude'
+            launchFromMain $db $script:entry @() | Should -BeTrue
+
+            $script:launched.harness | Should -Be 'claude'
+            $script:launched.cwd     | Should -Be 'C:/rec'
+            $script:launched.rest    | Should -Contain 'rec-1'
+        }
+
+        It "lists a hand-off launched in another harness, which the db holds" {
+            $script:entry.sessionIds = @('db-1', 'rec-1')
+            attachSessionRecords @($script:entry) @{ 'rec-1' = @{ planFile = $script:plan; harness = 'claude' } }
+
+            $shown = getShownSessions $script:entry (Get-PlanState -PlanFile $script:plan)
+
+            @($shown.info.sid | Sort-Object) | Should -Be @('db-1', 'rec-1')
+        }
     }
 }
 
@@ -605,6 +781,17 @@ Describe "resolveHarnessSessions" {
         resolveHarnessSessions @($entry) $records $script:live $script:orphans $script:harnessMap $false
 
         @($entry.sessionIds) | Should -HaveCount 1
+    }
+    It "marks a live session whose record names the plan live, not an orphan, and leaves the db alone" {
+        $entry = [pscustomobject]@{planFile='C:/plans/f.md'; cwd='C:/de'; sessionIds=@(); harness='pi'}
+        attachSessionRecords @($entry) @{ 'rec-1' = @{ planFile = 'C:/plans/f.md' } }
+        $records = @(@{ session_id='rec-1'; cwd=$null; harness='pi' })
+
+        resolveHarnessSessions @($entry) $records $script:live $script:orphans $script:harnessMap $false
+
+        $script:live         | Should -Contain 'rec-1'
+        $script:orphans      | Should -Not -Contain 'rec-1'
+        @($entry.sessionIds) | Should -HaveCount 0
     }
 }
 
@@ -1979,7 +2166,7 @@ Describe "openProject" {
         $plan  = newPlan "res-default-$($case -replace ' ', '-')" 'ready-to-implement'
         $entry = newEntry $plan @("sid-1", "sid-2")
         $db    = newDb $entry
-        Mock getSessionInfos { @((newInfo 'sid-1' (Get-Date)), (newInfo 'sid-2' (Get-Date))) }
+        Mock getSessionInfos { @((newInfo 'sid-1' (Get-Date).AddMinutes(2)), (newInfo 'sid-2' (Get-Date).AddMinutes(1))) }
         Mock Get-SessionRecord { @{ steps = $records[$SessionId] } }
         $script:pickerInitial = $null
         Mock pickFromList { $script:pickerInitial = $initialSelected; return $null }
@@ -2018,7 +2205,7 @@ Describe "openProject" {
 
         $null = openProject $db $entry @()
 
-        $script:pickerInitial | Should -Be 2   # sid-old (row 1) was last active before the state change
+        $script:pickerInitial | Should -Be 1   # sid-new; sid-old (row 2) was last active before the state change
     }
 
     It "a fresh launch writes nothing to the plan file, and adds one session id" {
@@ -3640,6 +3827,16 @@ Describe "resumeWasRefused" {
 
         $script:harnessAsked | Should -Be 'customtool'
     }
+    It "looks a session with a harness on record up under that harness" {
+        $recorded = [pscustomobject]@{ planFile = 'C:/plans/p.md'; harness = 'pi'; sessionIds = @('sid-1') }
+        attachSessionRecords @($recorded) @{ 'sid-1' = @{ harness = 'claude' } }
+        $script:harnessAsked = $null
+        Mock getSessionInfos { $script:harnessAsked = $harness; @() }
+
+        $null = resumeWasRefused $recorded 'sid-1' (Get-Date)
+
+        $script:harnessAsked | Should -Be 'claude'
+    }
 }
 
 Describe "getShortId" {
@@ -4321,6 +4518,7 @@ Describe "openUntracked" {
         Mock Read-Host { "" }
         Mock clearConsole { }
         Mock getPlansDir { return $script:untrackedRoot }
+        Mock Get-SessionRecords { @{} }
         Mock getDefaultHarness { return 'claude' }
         Mock getSessionInfos { @() }
         Mock pickFromList { return 0 }
@@ -4403,6 +4601,21 @@ Describe "openUntracked" {
         $result = openUntracked $db
 
         $result | Should -BeTrue
+    }
+    It "offers the sessions whose record names the opened plan" {
+        $plan = newUntrackedPlan 'recorded' 'ready-to-implement'
+        Mock getAvailablePlanFiles { return @($plan) }
+        Mock Get-SessionRecords { @{ 'rec-1' = @{ planFile = $plan; harness = 'claude' } } }
+        Mock getSessionInfos { param($sessionIds) @($sessionIds | ForEach-Object { [pscustomobject]@{ sid = $_; lastActive = Get-Date; summary = 's' } }) }
+        Mock getSessionModel { $null }
+        Mock tryInvokeAgentModelList { $null }
+        $script:offered = $null
+        Mock pickFromList { $script:offered = @($items); return 0 }
+        $db = [System.Collections.Generic.List[object]]::new()
+
+        $null = openUntracked $db
+
+        @($script:offered | Where-Object { $_.kind -eq 'session' }).info.sid | Should -Be 'rec-1'
     }
 }
 
