@@ -75,6 +75,13 @@ Describe "customizeTerminal" {
         $defaults.elevate | Should -Be $false
     }
 
+    It "turns on scroll marks on the scrollbar in profiles.defaults" {
+        $result = customizeTerminal $script:baseJson $script:filename "#1F2233"
+        $defaults = (ConvertFrom-Json $result -AsHashtable).profiles.defaults
+
+        $defaults.showMarksOnScrollbar | Should -Be $true
+    }
+
     It "adds the PowerShell profile with correct properties" {
         $result = customizeTerminal $script:baseJson $script:filename "#1F2233"
         $ps = (ConvertFrom-Json $result -AsHashtable).profiles.list |
@@ -137,6 +144,20 @@ Describe "customizeTerminal" {
         $ctrlBackspace = $keybindings | Where-Object { $_['id'] -eq 'User.sendInput.817164EE' }
         $ctrlBackspace         | Should -Not -BeNull
         $ctrlBackspace['keys'] | Should -Be 'ctrl+backspace'
+    }
+
+    It "binds ctrl+shift+up/down to the previous/next scroll mark" {
+        $result = customizeTerminal $script:baseJson $script:filename "#1F2233"
+        $json = ConvertFrom-Json $result -AsHashtable
+
+        foreach ($case in @(@{ Id = 'User.scrollToMark.previous'; Direction = 'previous'; Keys = 'ctrl+shift+up' },
+                            @{ Id = 'User.scrollToMark.next';     Direction = 'next';     Keys = 'ctrl+shift+down' })) {
+            $action  = $json.actions     | Where-Object { $_['id'] -eq $case.Id }
+            $binding = $json.keybindings | Where-Object { $_['id'] -eq $case.Id }
+            $action['command'].action    | Should -Be 'scrollToMark'
+            $action['command'].direction | Should -Be $case.Direction
+            $binding['keys']             | Should -Be $case.Keys
+        }
     }
 
     It "is idempotent: running twice produces the same result" {

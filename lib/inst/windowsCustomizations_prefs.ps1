@@ -82,6 +82,11 @@ function customizeTerminal([string] $content, [string] $filename, [string] $bgCo
     $content = Update-JsonSection $content @("keybindings", "[@id='User.sendInput.DFCDAF06']") (buildShiftEnterKeybinding)    $filename
     $content = Update-JsonSection $content @("actions",     "[@id='User.sendInput.817164EE']") (buildCtrlBackspaceAction)     $filename
     $content = Update-JsonSection $content @("keybindings", "[@id='User.sendInput.817164EE']") (buildCtrlBackspaceKeybinding) $filename
+    foreach ($mark in @(@{ Direction = 'previous'; Keys = 'ctrl+shift+up' }, @{ Direction = 'next'; Keys = 'ctrl+shift+down' })) {
+        $id = "User.scrollToMark.$($mark.Direction)"
+        $content = Update-JsonSection $content @("actions",     "[@id='$id']") (buildScrollToMarkAction $id $mark.Direction) $filename
+        $content = Update-JsonSection $content @("keybindings", "[@id='$id']") (buildKeybinding $id $mark.Keys)              $filename
+    }
 
     return $content
 }
@@ -107,7 +112,8 @@ function buildDefaultsSection {
         '                "face": "Cascadia Mono",'
         '                "size": 10'
         '            },'
-        '            "padding": "4"'
+        '            "padding": "4",'
+        '            "showMarksOnScrollbar": true'
         '        }'
     ) -join "`n"
 }
@@ -161,6 +167,25 @@ function buildCtrlBackspaceKeybinding {
         '        {'
         '            "id": "User.sendInput.817164EE",'
         '            "keys": "ctrl+backspace"'
+        '        }'
+    ) -join "`n"
+}
+
+# Scroll marks are where a shell or app emits OSC 133;A.
+function buildScrollToMarkAction([string] $id, [string] $direction) {
+    return @(
+        '        {'
+        "            `"command`": { `"action`": `"scrollToMark`", `"direction`": `"$direction`" },"
+        "            `"id`": `"$id`""
+        '        }'
+    ) -join "`n"
+}
+
+function buildKeybinding([string] $id, [string] $keys) {
+    return @(
+        '        {'
+        "            `"id`": `"$id`","
+        "            `"keys`": `"$keys`""
         '        }'
     ) -join "`n"
 }
