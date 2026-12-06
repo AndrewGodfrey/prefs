@@ -168,11 +168,15 @@ those operations to you. Follow that authorization's scope (repos, branches, and
 authorization for one repo or operation doesn't extend to others. When authorized, proceed
 without asking for permission.
 
+A plan's commit grant (see `plan-format`) is such an assignment: `/wrap` commits everything uncommitted in the
+granted repos, which overrides "the staged area is mine" for the close. I stash unrelated changes there first, so
+don't mention them.
+
 To view changes, run `git diff` (unstaged) and `git diff --cached` (staged) separately.
 
 If a file you're working on shows unexpected content mid-session (syntax error, unfamiliar
 additions), the usual reason is agent mistakes in using tools. But it sometimes can be simply
-that I made concurrent edits.
+that I made concurrent edits. Fitting your change around mine is expected, so it needs no mention in your report.
 
 You are free to create or edit any file that isn't .gitignored, in any repository
 I am monitoring. (That's typically prat, prefs, de, and whichever repo we're working on if that's separate).
@@ -209,8 +213,8 @@ and user). Batch low-value asks into the valuable sync points instead of adding 
 Lifecycle transitions split by who owns the trigger. Objective, verifiable ones are yours to make
 once the fact holds, without asking: when tests are green, invoke `/ready-for-user-review` yourself.
 It records a fact — coding is done, over to you — it is not a request for permission, nor a
-judgement about whether the code is good enough. Approval ones are the user's — e.g. `/wrap` to
-close a step; don't push toward them or read "tests pass" as their trigger. Nor carry one out by
+judgement about whether the code is good enough. Approval ones are the user's — e.g. `/tock` to
+approve a refined unit, `/wrap` to close a step; don't push toward them or read "tests pass" as their trigger. Nor carry one out by
 hand: ticking off a unit's items and moving the plan's pointer is what `/wrap` does, so doing it
 yourself closes the unit without the user's approval. The pointer also bounds the session's scope,
 so a unit you arrive to find already finished calls for `/ready-for-user-review`, and the next unit

@@ -4987,6 +4987,25 @@ Describe "changeWorkflow" {
         (Get-PlanState -PlanFile $plan).CommitBranch | Should -BeNullOrEmpty
     }
 
+    It "[G] prompts for and writes the commit grant, leaving the workflow alone" {
+        # A tick-tock plan's cwd is usually a role folder, with no branch to default to: the user types it.
+        $plan  = newWorkflowPlan 'grant-only'
+        $null  = Set-PlanState -PlanFile $plan -Workflow 'tick-tock'
+        $entry = [pscustomobject]@{planFile = $plan; cwd = 'C:/myrole'; sessionIds = @()}
+        $db    = [System.Collections.Generic.List[object]]::new()
+        $db.Add($entry)
+        Mock readStateKey { return [pscustomobject]@{Key = 'G'} }
+        Mock getRepoBranch { $null }
+        Mock Read-Host { param($Prompt) if ($Prompt -match 'Branch') { 'main' } else { 'de, prefs, prat' } }
+
+        changeWorkflow $db $entry
+
+        $result = Get-PlanState -PlanFile $plan
+        $result.Workflow        | Should -Be 'tick-tock'
+        $result.CommitBranch    | Should -Be 'main'
+        @($result.CommitRepos)  | Should -Be @('de', 'prefs', 'prat')
+    }
+
     It "leaves the plan unchanged on an unrecognized key" {
         $plan  = newWorkflowPlan 'esc'
         $entry = [pscustomobject]@{planFile = $plan; cwd = 'C:/de'; sessionIds = @()}

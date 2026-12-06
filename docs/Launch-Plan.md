@@ -294,14 +294,16 @@ session's plan" below), so the record calls the link `continuedFrom`.
 - **S — change state**: chiefly a repair tool for when something has gone wrong — normal state changes
   happen via the agent's state script during sessions. It doubles as the sanctioned lightweight advance
   gesture (`S` → `C`) for skipping straight to `ready-to-implement` after a refine that needs no plan
-  review; that path bypasses `/wrap`'s planning-close reflect, so use it sparingly. Menu: `[P] refining
+  review; that path bypasses `/tock`'s planning reflect, so use it sparingly. Menu: `[P] refining
   [C] coding [R] reviewing`. Writes through `Set-PlanState`. Blocked while a session is live.
 - **W — change workflow** (`changeWorkflow`): menu `[T] tick-tock [S] step-review [B] branch-review`,
   writes through `Set-PlanState -Workflow`. Picking `branch-review` also prompts for the commit grant
   (`setCommitGrant`) — branch first, defaulting to what the entry's `cwd` has checked out
   (`getRepoBranch`), shown and only ever written once confirmed (Enter) or overridden by typing; then a
   comma-separated repo list, with no inferred default. No branch typed and none inferred writes no grant.
-  `T`/`S` leave an existing grant untouched. Blocked while a session is live.
+  `T`/`S` leave an existing grant untouched. `[G] commit grant` runs the same grant prompt without changing the
+  workflow, e.g. a `main` grant for a `tick-tock` plan, whose `cwd` (usually a role folder) has no branch to
+  default to, so you type `main`. Blocked while a session is live.
 - **H — change harness**: picks among the selected harnesses (harness registry, see Configuration) that
   carry a `pickerKey` (`changeHarness`/`getHarnessPickerOptions`). Unlike state, harness is a db-only
   field (`saveDb`, not a plan-file write). prefs gives `copilot` no `pickerKey`, so it isn't offered here
@@ -356,9 +358,10 @@ Consumers read the plan from the record (`Get-SessionPlanFile`, or `sessionRecor
 
 ## The commit grant
 
-A plan's `commit-grant: { branch, repos }` frontmatter says the agent may commit, in those repos, on that
-branch — declared by hand, or written via `W`'s `setCommitGrant` (see above). Every launch through
-`launchCl` carries it, resume and fresh alike, as `-CommitBranch` / `-CommitRepo` on `cl`'s command line.
+A plan's `commit-grant: { branch, repos }` frontmatter names the repos and branch that `/wrap` commits the unit in
+(prat's `plan-format` skill says what a grant means, in any workflow). It's declared by hand, or written from the `W`
+screen's `B` or `G` (`setCommitGrant`, see above), and can name `main`. Every launch through `launchCl` carries it, resume and fresh
+alike, as `-CommitBranch` / `-CommitRepo` on `cl`'s command line.
 
 `resolveCommitGrant` turns each `repos` entry into a path — a prat repo id, or a path of its own when it
 contains a separator or a leading `~` — and checks the branch is checked out there. One entry that doesn't

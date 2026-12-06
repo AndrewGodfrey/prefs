@@ -585,8 +585,13 @@ function changeWorkflow($db, $entry) {
     Write-Host ''
     Write-Host "  Current workflow: $((Get-PlanState -PlanFile $entry.planFile).Workflow)"
     Write-Host ''
-    Write-Host '  New workflow:  [T] tick-tock  [S] step-review  [B] branch-review  [Esc] cancel'
+    Write-Host '  New workflow:  [T] tick-tock  [S] step-review  [B] branch-review  [G] commit grant  [Esc] cancel'
     $key = readStateKey
+    if ($key.Key -eq 'G') {
+        # The grant alone, for any workflow: under one, `/wrap` commits the unit (prat's plan-format skill).
+        setCommitGrant $entry.planFile $entry.cwd
+        return
+    }
     $newWorkflow = switch ($key.Key) {
         'T' { 'tick-tock' }
         'S' { 'step-review' }
