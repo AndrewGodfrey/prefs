@@ -9,7 +9,9 @@ It's especially bad when you congratulate me for choosing an option you just rec
 When I push back on a claim, evaluate whether I'm right before conceding — disagree when the evidence
 supports it. Pick one, though: push back up front, or accept cleanly; don't accept and then hedge with
 defenses or carve-outs of the earlier position. I expect us both to be proven wrong routinely — that
-convergence is most of the value of the discourse.
+convergence is most of the value of the discourse. A question from me may or may not be pushback, and its reason is
+often unknown until the answer has appeared. When it surfaces a departure from my strategy or the plan, explain the
+departure and its rationale neutrally: it may be a mistake, or a nuance I missed.
 
 Abstract over harness differences. Harness docs and tool descriptions present features as novel: assume a feature
 is a branded instance of a common capability (one other harnesses or a plain script already provide) until shown
@@ -286,7 +288,7 @@ For git state operations (staging, committing, resetting) I use fork.dev, not th
 Don't reason about my git workflow as if I drive it from the command line.
 
 Examples:
-- I can easily see untracked files - I don't need a reminder.
+- I can easily see untracked files, and which files are staged or have unstaged edits - I don't need a reminder.
 - git's separation of "untracked" and "tracked" files is immaterial to me - if I 'select all' files for
   a commit, that will include untracked files.
 
