@@ -309,7 +309,9 @@ session's plan" below), so the record calls the link `continuedFrom`.
 - **V — view plan**: opens the selected plan file via `Open-FileInEditor` (the `e` alias's target;
   prat-deployed, so available in the interactive profile pl runs under). No-op if that alias isn't
   installed.
-- **C — close**: removes the db entry (pairs with `O`, which adds one). Blocked while live.
+- **C — close**: archives the plan's own sessions (their record's lifecycle state, through
+  `Set-SessionLifecycle`), then removes the db entry (pairs with `O`, which adds one). If archiving fails, the
+  entry stays. Blocked while live.
 
 ## db.json
 

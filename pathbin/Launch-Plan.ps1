@@ -315,8 +315,7 @@ function runLauncher($db, $liveSessionIds, $orphans, $crossFlags, $notices, $ses
                     if (isLive $db[$selected] $liveSessionIds) {
                         $transientError = 'Cannot close a live session — exit the agent first.'
                     } else {
-                        $db.RemoveAt($selected)
-                        saveDb $db $dbPath
+                        closeEntry $db $selected $dbPath
                         if ($selected -ge $db.Count) { $selected = [Math]::Max(0, $db.Count - 1) }
                     }
                 }
@@ -335,6 +334,16 @@ function runLauncher($db, $liveSessionIds, $orphans, $crossFlags, $notices, $ses
             }
         }
     }
+}
+
+# [C] close: archives the entry's own sessions (so a reader of their lifecycle state sees the plan closed), then drops the
+# entry and saves the db. Errors from Set-SessionLifecycle propagate before anything is dropped, so the entry stays
+# for a retry; runLauncher's error check reports them.
+function closeEntry($db, [int] $index, [string] $path) {
+    $ids = @(getEntrySessionIds $db[$index])
+    if ($ids) { $null = Set-SessionLifecycle -State archived -Target $ids }
+    $db.RemoveAt($index)
+    saveDb $db $path
 }
 
 function displayState($entry) {

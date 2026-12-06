@@ -456,6 +456,53 @@ Describe "isLive" {
     }
 }
 
+Describe "closeEntry" {
+    BeforeEach {
+        $script:recDir = (New-Item -ItemType Directory "TestDrive:\close-$([guid]::NewGuid())").FullName
+        Mock Get-SessionWorkstreamDir { $script:recDir }
+        Mock Get-SessionRecordLegacyDirs { @() }
+        $script:closeDbPath = Join-Path $script:recDir 'db.json'
+        $script:own   = '11111111-1111-1111-1111-111111111111'
+        $script:other = '22222222-2222-2222-2222-222222222222'
+    }
+
+    It "archives each of the entry's sessions, its db's and its records', then drops it and saves the db" {
+        $a = [pscustomobject]@{ planFile = 'C:/plans/a.md'; cwd = 'C:/de'; sessionIds = @($script:own); harness = 'claude' }
+        $b = [pscustomobject]@{ planFile = 'C:/plans/b.md'; cwd = 'C:/de'; sessionIds = @(); harness = 'claude' }
+        $db = [System.Collections.Generic.List[object]]::new(); $db.Add($a); $db.Add($b)
+        attachSessionRecords $db @{ $script:other = @{ planFile = 'C:/plans/a.md' } }
+
+        closeEntry $db 0 $script:closeDbPath
+
+        (Get-SessionRecord -SessionId $script:own -WorkstreamDir $script:recDir).lifecycle   | Should -Be 'archived'
+        (Get-SessionRecord -SessionId $script:other -WorkstreamDir $script:recDir).lifecycle | Should -Be 'archived'
+        @($db.planFile) | Should -Be @('C:/plans/b.md')
+        @((loadDb $script:closeDbPath).planFile) | Should -Be @('C:/plans/b.md')
+    }
+
+    It "drops an entry with no sessions without writing any record" {
+        $db = [System.Collections.Generic.List[object]]::new()
+        $db.Add([pscustomobject]@{ planFile = 'C:/plans/a.md'; cwd = 'C:/de'; sessionIds = @(); harness = 'claude' })
+
+        closeEntry $db 0 $script:closeDbPath
+
+        $db.Count | Should -Be 0
+        @(Get-ChildItem $script:recDir -Filter '*-*.json') | Should -HaveCount 0
+        Test-Path $script:closeDbPath | Should -BeTrue
+    }
+
+    It "keeps the entry, and saves nothing, when archiving fails" {
+        Mock Set-SessionLifecycle { throw 'sessionRecord.py archive failed' }
+        $db = [System.Collections.Generic.List[object]]::new()
+        $db.Add([pscustomobject]@{ planFile = 'C:/plans/a.md'; cwd = 'C:/de'; sessionIds = @($script:own); harness = 'claude' })
+
+        { closeEntry $db 0 $script:closeDbPath } | Should -Throw '*archive failed*'
+
+        $db.Count | Should -Be 1
+        Test-Path $script:closeDbPath | Should -BeFalse
+    }
+}
+
 Describe "session records" {
     Context "attachSessionRecords" {
         It "lists the db's sessions and every session whose record names the plan, in any spelling" {
