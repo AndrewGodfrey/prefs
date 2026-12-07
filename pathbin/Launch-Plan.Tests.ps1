@@ -132,17 +132,40 @@ Describe "saveDb / loadDb round-trip" {
         (Get-Content "TestDrive:\rt-legacy-launches.json" -Raw) | Should -Not -Match 'launches'
         (loadDb "TestDrive:\rt-legacy-launches.json")[0].planFile | Should -Be 'p.md'
     }
-    It "round-trips the remembered model; an entry without one loads as null" {
+    It "round-trips the remembered models; an entry without one loads as null" {
         $entries = @(
-            [pscustomobject]@{planFile = "C:/plans/m.md"; cwd = "C:/de"; sessionIds = @(); harness = "claude"; model = "opus-x"}
+            [pscustomobject]@{planFile = "C:/plans/m.md"; cwd = "C:/de"; sessionIds = @(); harness = "claude"; models = @{refine = "opus-x"; implement = "local"}}
             [pscustomobject]@{planFile = "C:/plans/n.md"; cwd = "C:/de"; sessionIds = @(); harness = "claude"}
         )
 
         saveDb $entries "TestDrive:\rt-model.json"
         $result = loadDb "TestDrive:\rt-model.json"
 
-        $result[0].model | Should -Be 'opus-x'
-        $result[1].model | Should -BeNullOrEmpty
+        $result[0].models.refine    | Should -Be 'opus-x'
+        $result[0].models.implement | Should -Be 'local'
+        $result[1].models           | Should -BeNullOrEmpty
+    }
+
+    It "loadDb of an old-shape entry (with model) gives every phase that model" {
+        Set-Content "TestDrive:\db-old-model.json" '[{"planFile":"p.md","cwd":"C:/de","sessionIds":[],"harness":"claude","model":"opus-x"}]'
+
+        $result = loadDb "TestDrive:\db-old-model.json"
+
+        $result[0].models.refine    | Should -Be 'opus-x'
+        $result[0].models.implement | Should -Be 'opus-x'
+        $result[0].models.plan      | Should -Be 'opus-x'
+        $result[0].models.discuss   | Should -Be 'opus-x'
+        $result[0].models.review    | Should -Be 'opus-x'
+    }
+
+    It "saveDb writes models, not model" {
+        $entries = @([pscustomobject]@{planFile = "C:/plans/m.md"; cwd = "C:/de"; sessionIds = @(); harness = "claude"; models = @{refine = "opus-x"}})
+
+        saveDb $entries "TestDrive:\rt-models-only.json"
+        $raw = Get-Content "TestDrive:\rt-models-only.json" -Raw
+
+        $raw | Should -Match '"models"'
+        $raw | Should -Not -Match '"model":'
     }
 }
 
@@ -235,6 +258,19 @@ Describe "attachEntryInfo" {
         $db[0].enterRow.widget.ownModel | Should -Be 'opus-x'   # the widget is set up on the target row
         $db[1].enterRow.kind     | Should -Be 'fresh'
         $db[1].enterRow.widget.harness | Should -Be 'claude'
+    }
+    It "a handed-off session is spent, so Enter launches fresh even though its step is still open" {
+        Mock getSessionInfos { param($sessionIds) @($sessionIds | Where-Object { $_ } | ForEach-Object {
+            [pscustomobject]@{sid = $_; lastActive = (Get-Date).AddMinutes(1); summary = 's'}
+        }) }
+        Mock Get-SessionRecord { @{ steps = @('Step 1'); handedOff = '2026-12-07T10:00:00+00:00' } }
+        $db = @(
+            [pscustomobject]@{planFile = (newAttachPlan 'handed-off' 'ready-to-implement'); cwd = "C:/de"; sessionIds = @('sid-1'); harness = 'claude'}
+        )
+
+        attachEntryInfo $db
+
+        $db[0].enterKind | Should -Be 'fresh'
     }
 
     It "attaches a legacy checkpointed plan's migrated state" {
@@ -1524,6 +1560,9 @@ Describe "launch widget" {
         Mock tryInvokeAgentModelList { widgetModelTable }
         Mock getHarnessPickerOptions { [ordered]@{ P = 'mytool'; C = 'claude' } }
         Mock saveDb { }
+        Mock launchCl { 0 }
+        Mock clearRunReport { }
+        Mock showLaunchError { }
     }
 
     It "on the fresh row: the entry's harness, on the default model" {
@@ -1536,23 +1575,60 @@ Describe "launch widget" {
         $widget.modelList[$widget.modelIndex].displayName | Should -Be '<default>'
     }
 
-    It "on the fresh row: the plan's remembered model, when the harness's list has it" {
+    It "on the fresh row: the plan's remembered model for its phase, when the harness's list has it" {
         $widget = newWidget 'mytool'
-        $widget.entry | Add-Member model 'opus-x'
+        $widget.entry | Add-Member models @{implement = 'opus-x'} -Force
 
         resetLaunchWidget $widget (freshRow $widget)
 
         getLaunchWidgetModel $widget | Should -Be 'opus-x'
     }
 
-    It "on the fresh row: <default> when the remembered model isn't in the harness's list" {
+    It "on the fresh row: <default> when the remembered model for its phase isn't in the harness's list" {
         $widget = newWidget 'claude'
-        $widget.entry | Add-Member model 'opus-x'
+        $widget.entry | Add-Member models @{implement = 'opus-x'} -Force
 
         resetLaunchWidget $widget (freshRow $widget)
 
         getLaunchWidgetModel $widget | Should -BeNullOrEmpty
         @($widget.modelList.displayName) | Should -Be @('Sonnet', '<default>')   # not appended, as a session's own is
+    }
+    It "the fresh row for each phase starts on that phase's model, and on <default> with none" -TestCases @(
+        @{ phase = 'refine';    models = @{refine = 'opus-x'};    expected = 'opus-x' }
+        @{ phase = 'implement'; models = @{implement = 'opus-x'}; expected = 'opus-x' }
+        @{ phase = 'plan';      models = @{plan = 'opus-x'};      expected = 'opus-x' }
+        @{ phase = 'discuss';   models = @{discuss = 'opus-x'};   expected = 'opus-x' }
+        @{ phase = 'review';    models = @{review = 'opus-x'};    expected = 'opus-x' }
+        @{ phase = 'implement'; models = @{refine = 'opus-x'};    expected = $null }
+        @{ phase = 'implement'; models = $null;                   expected = $null }
+    ) {
+        param($phase, $models, $expected)
+        $widget = newWidget 'mytool'
+        if ($models) { $widget.entry | Add-Member models $models -Force }
+        $row = @{ kind = 'fresh'; phase = $phase; widget = $widget }
+
+        resetLaunchWidget $widget $row
+
+        getLaunchWidgetModel $widget | Should -Be $expected
+    }
+
+    It "a fresh implement launch records models.implement and leaves models.refine alone" {
+        $plan  = "$script:widgetPlansRoot/w.md"
+        Set-Content $plan @('# w', '', '## Step 1: first')
+        $null  = Set-PlanState -PlanFile $plan -State 'ready-to-implement'
+        $entry = [pscustomobject]@{ planFile = $plan; cwd = 'C:/de'; sessionIds = @(); harness = 'mytool' }
+        $entry | Add-Member models @{refine = 'opus-x'} -Force
+        $db    = [System.Collections.Generic.List[object]]::new(); $db.Add($entry)
+        $widget = newLaunchWidget $entry $db 'tick-tock'
+        $row    = @{ kind = 'fresh'; phase = 'implement'; widget = $widget }
+        resetLaunchWidget $widget $row
+        # Pick the local model (index 0)
+        $widget.modelIndex = 0
+
+        $null = launchRow $db $entry $row 'implement' (Get-PlanState -PlanFile $plan)
+
+        $entry.models.implement | Should -Be 'local'
+        $entry.models.refine    | Should -Be 'opus-x'
     }
 
     It "an unrecognized workflow is tick-tock, as endsRunAtPhaseBoundary reads it" {
@@ -2020,9 +2096,9 @@ Describe "buildRowFields" {
 
     It "shows the model Enter would launch with after the name, and none on a pick row" {
         Mock tryInvokeAgentModelList { @{ claude = @{ large = @{ displayName = 'Opus'; model = 'opus-x'; relativeCost = 5 } } } }
-        $entry  = [pscustomobject]@{planFile = 'C:/plans/a.md'; harness = 'claude'; model = 'opus-x'; enterKind = 'fresh'}
+        $entry  = [pscustomobject]@{planFile = 'C:/plans/a.md'; harness = 'claude'; models = @{implement = 'opus-x'}; enterKind = 'fresh'}
         $widget = newLaunchWidget $entry $null 'tick-tock'
-        $entry | Add-Member enterRow @{ kind = 'fresh'; widget = $widget }
+        $entry | Add-Member enterRow @{ kind = 'fresh'; phase = 'implement'; widget = $widget }
         resetLaunchWidget $widget $entry.enterRow
 
         $f = buildRowFields $entry $false $false $false 10 200
@@ -2965,21 +3041,21 @@ Describe "openProject" {
         param($modelIndex, $expected)
         $plan  = newPlan "remember-$modelIndex" 'ready-to-implement'
         $entry = newEntry $plan
-        $entry | Add-Member model 'stale'
+        $entry | Add-Member models @{implement = 'stale'} -Force
         $db    = newDb $entry
         Mock tryInvokeAgentModelList { @{ claude = @{ large = @{ displayName = 'Opus'; model = 'Opus'; relativeCost = 5 } } } }
         Mock pickFromList { $items[0].widget.modelIndex = $modelIndex; return 0 }
 
         openProject $db $entry @()
 
-        $entry.model | Should -Be $expected
+        $entry.models.implement | Should -Be $expected
         Should -Invoke saveDb -Times 1
     }
 
     It "a resume leaves the remembered model alone" {
         $plan  = newPlan 'remember-resume' 'ready-to-implement'
         $entry = newEntry $plan @("sid-1")
-        $entry | Add-Member model 'Opus'
+        $entry | Add-Member models @{implement = 'Opus'} -Force
         $db    = newDb $entry
         Mock getSessionInfos { @(newInfo 'sid-1' (Get-Date)) }
         Mock getSessionModel { 'local' }
@@ -2988,7 +3064,7 @@ Describe "openProject" {
         openProject $db $entry @()
 
         $script:launched.rest | Should -Contain '--resume'
-        $entry.model          | Should -Be 'Opus'
+        $entry.models.implement | Should -Be 'Opus'
     }
 }
 
@@ -3075,7 +3151,7 @@ Describe "main screen" {
             $script:launched.rest | Should -Contain "Please do the next step in $plan"
             $i = [array]::IndexOf([object[]]$script:launched.rest, '--model')
             $script:launched.rest[$i + 1] | Should -Be 'local'
-            $entry.model          | Should -Be 'local'
+            $entry.models.implement       | Should -Be 'local'
         }
 
         It "resume: resumes the one unspent session, with no --model" {
@@ -3181,7 +3257,7 @@ Describe "main screen" {
         It "a fresh row starts on the plan's remembered model" {
             $plan  = newMainPlan 'cycle-remembered'
             $script:unspentIds = @()
-            $entry = [pscustomobject]@{ planFile = $plan; cwd = 'C:/de'; sessionIds = @(); harness = 'claude'; model = 'Opus' }
+            $entry = [pscustomobject]@{ planFile = $plan; cwd = 'C:/de'; sessionIds = @(); harness = 'claude'; models = @{implement = 'Opus'} }
             updateEntryInfo $entry
 
             getLaunchWidgetModel $entry.enterRow.widget | Should -Be 'Opus'
@@ -4241,6 +4317,183 @@ Describe "getLaunchAction" {
         (getLaunchAction (newPlanState 'ready-to-implement' $false)).intent | Should -Be 'implement'
     }
 
+}
+Describe "getAutoLaunchPhase" {
+    BeforeAll {
+        $script:planFile = 'C:/plans/auto.md'
+        $script:launchedAt = [datetime]::Parse('2026-12-07T10:00:00Z', [cultureinfo]::InvariantCulture, 'AdjustToUniversal, AssumeUniversal')
+
+        function newAutoEntry([string] $enterKind = 'fresh', $records = $null) {
+            [pscustomobject]@{
+                planFile    = $script:planFile
+                enterKind   = $enterKind
+                sessionRecords = if ($records) { $records } else { @{} }
+            }
+        }
+        function newAutoPlanState([string] $state) {
+            [pscustomobject]@{ State = $state; HasSteps = $true; Workflow = 'tick-tock' }
+        }
+        function newLastLaunch([string] $planFile = $script:planFile, [string] $state = 'ready-for-refined-step-review') {
+            @{ planFile = $planFile; launchedAt = $script:launchedAt; state = $state }
+        }
+    }
+
+    It "returns the phase when every condition holds" {
+        $entry = newAutoEntry 'fresh' @{ 'sid-1' = @{ handedOff = '2026-12-07T10:00:01+00:00' } }
+        $planState = newAutoPlanState 'ready-to-implement'
+
+        getAutoLaunchPhase (newLastLaunch) $entry $planState $false | Should -Be 'implement'
+    }
+
+    It "returns $null when the last launch was for a different plan" {
+        $entry = newAutoEntry 'fresh' @{ 'sid-1' = @{ handedOff = '2026-12-07T10:00:01+00:00' } }
+        $planState = newAutoPlanState 'ready-to-implement'
+
+        getAutoLaunchPhase (newLastLaunch 'C:/plans/other.md') $entry $planState $false | Should -BeNullOrEmpty
+    }
+
+    It "returns $null when the entry is live" {
+        $entry = newAutoEntry 'fresh' @{ 'sid-1' = @{ handedOff = '2026-12-07T10:00:01+00:00' } }
+        $planState = newAutoPlanState 'ready-to-implement'
+
+        getAutoLaunchPhase (newLastLaunch) $entry $planState $true | Should -BeNullOrEmpty
+    }
+
+    It "returns $null when enterKind is not fresh" -TestCases @(
+        @{ kind = 'resume' }
+        @{ kind = 'pick' }
+    ) {
+        param($kind)
+        $entry = newAutoEntry $kind @{ 'sid-1' = @{ handedOff = '2026-12-07T10:00:01+00:00' } }
+        $planState = newAutoPlanState 'ready-to-implement'
+
+        getAutoLaunchPhase (newLastLaunch) $entry $planState $false | Should -BeNullOrEmpty
+    }
+
+    It "returns $null when the plan state is unchanged" {
+        $entry = newAutoEntry 'fresh' @{ 'sid-1' = @{ handedOff = '2026-12-07T10:00:01+00:00' } }
+        $planState = newAutoPlanState 'ready-for-refined-step-review'
+
+        getAutoLaunchPhase (newLastLaunch) $entry $planState $false | Should -BeNullOrEmpty
+    }
+
+    It "returns $null when the intent is review" {
+        $entry = newAutoEntry 'fresh' @{ 'sid-1' = @{ handedOff = '2026-12-07T10:00:01+00:00' } }
+        $planState = newAutoPlanState 'ready-for-user-review'
+
+        getAutoLaunchPhase (newLastLaunch) $entry $planState $false | Should -BeNullOrEmpty
+    }
+
+    It "returns $null when no session has handedOff at or after launchedAt" -TestCases @(
+        @{ case = 'no handedOff';    records = @{ 'sid-1' = @{ steps = @('Step 1') } } }
+        @{ case = 'handedOff before'; records = @{ 'sid-1' = @{ handedOff = '2026-12-07T09:59:59+00:00' } } }
+    ) {
+        param($records)
+        $entry = newAutoEntry 'fresh' $records
+        $planState = newAutoPlanState 'ready-to-implement'
+
+        getAutoLaunchPhase (newLastLaunch) $entry $planState $false | Should -BeNullOrEmpty
+    }
+
+    It "returns $null with no last launch" {
+        $entry = newAutoEntry 'fresh' @{ 'sid-1' = @{ handedOff = '2026-12-07T10:00:01+00:00' } }
+        $planState = newAutoPlanState 'ready-to-implement'
+
+        getAutoLaunchPhase $null $entry $planState $false | Should -BeNullOrEmpty
+    }
+}
+Describe "runAutoLaunchCountdown" {
+    BeforeEach {
+        Mock Write-Host { }
+    }
+
+    It "a key cancels: returns $false" {
+        Mock keyAvailable { $true }
+        Mock readListKey { [pscustomobject]@{Key = 'A'} }
+        Mock sleepMs { }
+
+        runAutoLaunchCountdown 'implement' 'claude: Opus' | Should -BeFalse
+    }
+
+    It "no key: returns $true after the deadline" {
+        Mock keyAvailable { $false }
+        Mock sleepMs { }
+
+        runAutoLaunchCountdown 'implement' 'claude: Opus' 0 | Should -BeTrue
+    }
+}
+
+Describe "tryAutoLaunch" {
+    BeforeAll {
+        $script:taRoot = ((New-Item -ItemType Directory "TestDrive:\plans-ta").FullName -replace '\\', '/').TrimEnd('/')
+
+        function newTaPlan([string] $name, [string] $state = 'ready-to-implement') {
+            $path = "$script:taRoot/$name.md"
+            Set-Content $path @("# $name", "", "## Step 1: first")
+            $null = Set-PlanState -PlanFile $path -State $state
+            return $path
+        }
+        function newTaEntry([string] $plan, $records = $null) {
+            $entry = [pscustomobject]@{ planFile = $plan; cwd = 'C:/de'; sessionIds = @(); harness = 'claude' }
+            if ($records) { $entry | Add-Member sessionRecords $records -Force }
+            $db = [System.Collections.Generic.List[object]]::new(); $db.Add($entry)
+            attachEntryInfo $db
+            return $entry
+        }
+        function utc([string] $s) { [datetime]::Parse($s, [cultureinfo]::InvariantCulture, 'AdjustToUniversal, AssumeUniversal') }
+    }
+
+    BeforeEach {
+        Mock saveDb { }
+        Mock Write-Host { }
+        Mock clearConsole { }
+        Mock getSessionInfos { @() }
+        Mock Get-SessionRecord { $null }
+        Mock getSessionModel { $null }
+        Mock tryInvokeAgentModelList { $null }
+        Mock renderList { }
+        Mock runAutoLaunchCountdown { $true }
+        $script:launched = $null
+        Mock launchFromMain { $script:launched = $true; return $true }
+    }
+
+    It "launches when the last launch qualifies" {
+        $plan  = newTaPlan 'ta-qualify'
+        $entry = newTaEntry $plan @{ 'sid-1' = @{ handedOff = '2026-12-07T10:00:01+00:00' } }
+        $db    = [System.Collections.Generic.List[object]]::new(); $db.Add($entry)
+        $lastLaunch = @{ planFile = $plan; launchedAt = (utc '2026-12-07T10:00:00Z'); state = 'ready-for-refined-step-review' }
+
+        $result = tryAutoLaunch $db 0 @() @() @() @() $null $lastLaunch
+
+        $result | Should -Be $plan
+        $script:launched | Should -BeTrue
+    }
+
+    It "shows no countdown when the last launch doesn't qualify" {
+        $plan  = newTaPlan 'ta-noqualify'
+        $entry = newTaEntry $plan @{}
+        $db    = [System.Collections.Generic.List[object]]::new(); $db.Add($entry)
+        $lastLaunch = @{ planFile = $plan; launchedAt = (utc '2026-12-07T10:00:00Z'); state = 'ready-to-implement' }
+
+        $result = tryAutoLaunch $db 0 @() @() @() @() $null $lastLaunch
+
+        $result | Should -BeNullOrEmpty
+        $script:launched | Should -BeNullOrEmpty
+        Should -Invoke renderList -Times 0
+    }
+
+    It "no second countdown after an auto-launched session exits without changing the state" {
+        $plan  = newTaPlan 'ta-noloop'
+        $entry = newTaEntry $plan @{ 'sid-1' = @{ handedOff = '2026-12-07T10:00:01+00:00' } }
+        $db    = [System.Collections.Generic.List[object]]::new(); $db.Add($entry)
+        # The auto-launched session exits without changing the state: state is still ready-to-implement
+        $lastLaunch = @{ planFile = $plan; launchedAt = (utc '2026-12-07T10:00:00Z'); state = 'ready-to-implement' }
+
+        $result = tryAutoLaunch $db 0 @() @() @() @() $null $lastLaunch
+
+        $result | Should -BeNullOrEmpty
+        Should -Invoke renderList -Times 0
+    }
 }
 
 Describe "getSessionPickerTitle" {

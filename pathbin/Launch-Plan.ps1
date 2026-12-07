@@ -2,7 +2,8 @@
 # Interactive launcher for plan-based agent sessions (Claude Code and GitHub Copilot).
 # Plan lifecycle state lives in plan-file frontmatter (Get-PlanState/Set-PlanState); the local db
 # only associates plans with sessions and a cwd. Enter is state-driven; after a session exits, pl
-# returns to its TUI with freshly resolved state.
+# returns to its TUI with freshly resolved state, and auto-launches the next phase when the session
+# handed off and moved the plan's state.
 #
 # Design: see docs/Launch-Plan.md
 
@@ -30,7 +31,8 @@ function main {
     $lastPlan = $null
     while ($true) {
         $ctx = buildLauncherContext
-        $lastPlan = runLauncher $ctx.db $ctx.liveSessionIds $ctx.orphans $ctx.crossFlags $ctx.notices $ctx.sessionHarness $lastPlan $ctx.runReport
+        $lastPlan = runLauncher $ctx.db $ctx.liveSessionIds $ctx.orphans $ctx.crossFlags $ctx.notices $ctx.sessionHarness $lastPlan $ctx.runReport $script:lastLaunch
+        $script:lastLaunch = $null
         if (-not $lastPlan) { return }
     }
 }
@@ -88,7 +90,7 @@ function updateEntryInfo($entry) {
     $planState = Get-PlanState -PlanFile $entry.planFile
     $target    = getEnterTarget (getShownSessions $entry $planState)
     $widget    = newLaunchWidget $entry $null $planState.Workflow
-    $row       = if ($target.kind -eq 'resume') { newSessionRow $entry $target.info $widget } else { @{ kind = 'fresh'; widget = $widget } }
+    $row       = if ($target.kind -eq 'resume') { newSessionRow $entry $target.info $widget } else { @{ kind = 'fresh'; phase = (getLaunchPhase $planState 'Enter'); widget = $widget } }
     resetLaunchWidget $widget $row
     $entry | Add-Member -NotePropertyName state -NotePropertyValue $planState.State -Force
     $entry | Add-Member -NotePropertyName nextStep -NotePropertyValue $planState.First -Force
@@ -195,11 +197,16 @@ function getSessionCwd($entry, [string] $sid) {
 
 # Returns the launched plan's planFile after a cl launch (the caller rebuilds context and
 # re-enters, restoring the selection), or $null on quit.
-function runLauncher($db, $liveSessionIds, $orphans, $crossFlags, $notices, $sessionHarness, $initialPlanFile, $runReport = $null) {
+function runLauncher($db, $liveSessionIds, $orphans, $crossFlags, $notices, $sessionHarness, $initialPlanFile, $runReport = $null, $lastLaunch = $null) {
     $selected      = indexOfPlan $db $initialPlanFile
     $transientError = $null
     $dirty         = $true
     $moving        = $false   # M's move mode: ↑/↓ move the selected plan instead of the selection
+
+    # Auto-launch: the last session exited and moved the plan to a new phase, and it handed off.
+    $autoLaunched = tryAutoLaunch $db $selected $liveSessionIds $orphans $crossFlags $notices $runReport $lastLaunch
+    if ($autoLaunched) { return $autoLaunched }
+
     while ($true) {
         # Idle refresh: a plan changed by a session, by hand, or on another machine shows a stale
         # state/nextStep until the next render, so poll the plan-file mtimes each tick and mark the
@@ -689,6 +696,31 @@ function getLaunchAction($planState) {
     }
     return @{ intent = $intent }
 }
+# Pure: the phase to auto-launch after a session exits, or $null. $lastLaunch is the launch that just returned
+# (@{ planFile; launchedAt; state }), $entry the re-selected entry, $planState its current state, $live whether it
+# has a live session. Returns (getLaunchAction $planState).intent when all of these hold:
+# - $lastLaunch is for this entry's plan, and the entry isn't live.
+# - $entry.enterKind is 'fresh'. Several unspent sessions (pick) are the user's to choose between.
+# - The plan's state differs from $lastLaunch.state: the session moved the plan to a new phase.
+# - The intent is 'refine' or 'implement'. 'review' stays a manual Enter.
+# - One of the entry's sessionRecords has handedOff at or after $lastLaunch.launchedAt.
+function getAutoLaunchPhase($lastLaunch, $entry, $planState, [bool] $live) {
+    if (-not $lastLaunch) { return $null }
+    if ($live) { return $null }
+    if ($lastLaunch.planFile -ne $entry.planFile) { return $null }
+    if ($entry.enterKind -ne 'fresh') { return $null }
+    if ($planState.State -eq $lastLaunch.state) { return $null }
+    $intent = (getLaunchAction $planState).intent
+    if ($intent -notin @('refine', 'implement')) { return $null }
+    $launchedUtc = $lastLaunch.launchedAt.ToUniversalTime()
+    foreach ($record in $entry.sessionRecords.Values) {
+        if ($record.handedOff) {
+            $handedOffUtc = ([datetime] $record.handedOff).ToUniversalTime()
+            if ($handedOffUtc -ge $launchedUtc) { return $intent }
+        }
+    }
+    return $null
+}
 
 # By creating our own guid for fresh sessions, we can identify the corresponding process later.
 # Mutates $entry.sessionIds so the new session is tracked immediately, without waiting for the next command-line scan.
@@ -908,6 +940,7 @@ function launchRow($db, $entry, $row, [string] $phase, $planState) {
         # it has none.
         $resumePlan = if ($row.related) { (getEntrySessionRecord $entry $picked.sid).planFile }
         if (-not $resumePlan) { $resumePlan = $entry.planFile }
+        $script:lastLaunch = @{ planFile = $entry.planFile; launchedAt = $launchedAt; state = $planState.State }
         $exitCode   = launchCl $row.harness $row.cwd $resumePlan @resumeArgs
         if ($exitCode -ne 0) {
             # No console clear: the harness printed why it failed, and that is the useful part.
@@ -930,8 +963,9 @@ function launchRow($db, $entry, $row, [string] $phase, $planState) {
     $modelArgs = getModelArgs $model
     # The widget's workflow, since W in the picker may have changed it after $planState was read.
     $workflow  = $widget.workflowList[$widget.workflowIndex]
-    # Every fresh launch remembers its model, for the plan's next fresh row (saved with the cwd below).
-    $entry | Add-Member -NotePropertyName model -NotePropertyValue $model -Force
+    # Every fresh launch remembers its model for its phase, for the plan's next fresh row in that phase.
+    if (-not $entry.models) { $entry | Add-Member -NotePropertyName models -NotePropertyValue @{} -Force }
+    $entry.models[$phase] = $model
 
     # A fresh dispatch into refine/implement, on branch-review with a headless-capable harness, hands
     # off to the unattended run instead of a single launch — see isBranchReviewLoopable. A hand-off
@@ -954,6 +988,7 @@ function launchRow($db, $entry, $row, [string] $phase, $planState) {
 
     $entry.cwd = normalizePath $PWD.Path
     saveDb $db $dbPath
+    $script:lastLaunch = @{ planFile = $entry.planFile; launchedAt = (Get-Date); state = $planState.State }
     $exitCode = launchCl $harness $entry.cwd $entry.planFile @modelArgs @sessionArgs $prompt
     showLaunchError $exitCode
     return $true
@@ -1449,6 +1484,39 @@ function clearConsole   { [Console]::Clear() }        # thin wrapper so tests ca
 function readStateKey   { [Console]::ReadKey($true) } # thin wrapper so tests can mock it
 function readListKey    { [Console]::ReadKey($true) } # thin wrapper so tests can mock it
 function getConsoleWidth { [Console]::WindowWidth }   # thin wrapper so tests can mock it
+function keyAvailable   { [Console]::KeyAvailable }   # thin wrapper so tests can mock it
+function sleepMs([int] $ms) { Start-Sleep -Milliseconds $ms }  # thin wrapper so tests can mock it
+# The auto-launch check: if the last launch qualifies (getAutoLaunchPhase), render the list, run the
+# countdown, and launch if uncancelled. Returns the launched planFile, or $null when no auto-launch.
+function tryAutoLaunch($db, [int] $selected, $liveSessionIds, $orphans, $crossFlags, $notices, $runReport, $lastLaunch) {
+    if (-not $lastLaunch -or $selected -lt 0) { return $null }
+    $entry     = $db[$selected]
+    $planState = Get-PlanState -PlanFile $entry.planFile
+    $phase     = getAutoLaunchPhase $lastLaunch $entry $planState (isLive $entry $liveSessionIds)
+    if (-not $phase) { return $null }
+    renderList $db $selected $liveSessionIds $orphans $crossFlags $notices $null $runReport $false
+    $modelDisplay = getLaunchWidgetSettings $entry.enterRow.widget
+    if (runAutoLaunchCountdown $phase $modelDisplay) {
+        clearConsole
+        if (launchFromMain $db $entry $liveSessionIds) { return $entry.planFile }
+    }
+    return $null
+}
+
+# The auto-launch countdown: shows "Starting <phase> session with <model> in 1 s — any key cancels"
+# below the list, polls for a key every 100 ms for 1 s. Returns $true when uncancelled (launch),
+# $false when a key cancels. A key that cancels is consumed, not dispatched as a TUI command.
+function runAutoLaunchCountdown([string] $phase, [string] $modelDisplay, [double] $seconds = 1) {
+    $line = "  Starting $phase session with $modelDisplay in 1 s — any key cancels"
+    Write-Host ''
+    Write-Host $line -ForegroundColor Yellow
+    $deadline = (Get-Date).AddSeconds($seconds)
+    while ((Get-Date) -lt $deadline) {
+        if (keyAvailable) { $null = readListKey; return $false }
+        sleepMs 100
+    }
+    return $true
+}
 
 # Truncates $label to at most $width characters, ellipsis-terminated when it doesn't fit — so a
 # long label gets shortened instead of the terminal line-wrapping it and breaking column alignment.
@@ -1650,12 +1718,17 @@ function loadDb([string] $path) {
     if (-not (Test-Path $path)) { return @() }
     $raw = Get-Content $path -Raw | ConvertFrom-Json
     return @($raw | Where-Object { $_.planFile } | ForEach-Object {
+        # Self-migrating: an old entry's single `model` becomes `models` with that model for every phase,
+        # so each phase starts where it does today. `saveDb` writes only `models`.
+        $models = if ($_.models) { $_.models }
+                  elseif ($_.model) { @{ refine = $_.model; implement = $_.model; plan = $_.model; discuss = $_.model; review = $_.model } }
+                  else { $null }
         [pscustomobject]@{
             planFile   = $_.planFile
             cwd        = $_.cwd
             sessionIds = @($_.sessionIds | Where-Object { $_ })
             harness    = if ($_.harness) { $_.harness } else { getDefaultHarness }
-            model      = $_.model
+            models     = $models
         }
     })
 }
@@ -1669,8 +1742,9 @@ function saveDb($db, [string] $path) {
             cwd      = $_.cwd
             sessionIds = @($_.sessionIds)
             harness  = if ($_.harness) { $_.harness } else { getDefaultHarness }
-            # The model of the plan's last fresh launch, which the fresh row's widget starts on (resetLaunchWidget).
-            model    = $_.model
+            # Per-phase remembered models: the model of the plan's last fresh launch in each phase,
+            # which that phase's fresh row starts on (resetLaunchWidget).
+            models   = $_.models
         }
     })
     (ConvertTo-Json -InputObject $persisted -Depth 5) | Set-Content $path -Encoding UTF8
@@ -1860,7 +1934,8 @@ function getWorkflowIndex($workflowList, [string] $workflow) {
 }
 
 # A session row carries its own harness and model (`harness`, `model`: newSessionRow reads them from its log). The
-# fresh row's own model is the plan's remembered one (the entry's `model`, from its last fresh launch).
+# fresh row's own model is the plan's remembered model for its phase (`models[<phase>]`, from its last fresh launch
+# in that phase).
 function resetLaunchWidget($widget, $row) {
     $widget.rowKind = $row.kind
     if ($row.kind -eq 'session') {
@@ -1868,7 +1943,7 @@ function resetLaunchWidget($widget, $row) {
         $widget.ownModel   = $row.model
     } else {
         $widget.ownHarness = $widget.entry.harness
-        $widget.ownModel   = $widget.entry.model
+        $widget.ownModel   = if ($widget.entry.models) { $widget.entry.models[$row.phase] } else { $null }
     }
     setLaunchWidgetHarness $widget $widget.ownHarness
     $widget.ownModelIndex = $widget.modelIndex

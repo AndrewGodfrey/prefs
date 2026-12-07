@@ -63,7 +63,7 @@ above and the wording of the `refine` prompt below), pl can also write it — se
 
 A session is spent when its work is done (`sessionIsSpent`):
 
-- it handed its work on to a later session (`handedOff` in its record, which the `wrap-session` skill writes);
+- it handed its work on to a later session (`handedOff` in its record, which the `wrap-session` and `/tock` skills write);
 - every step it worked on (`steps` in its record) has left the plan, which is what `/wrap` does to a closed step;
 - or it was superseded: the plan's `state-changed` is later than the session's last activity (its log's
   `lastActive`), so another session, or a hand edit through `S`, moved the step on. The session that made a change
@@ -133,11 +133,11 @@ recently active, each with whether it's spent, see Spent sessions above):
 from the plan again at launch. A `[live]` plan goes to the picker's live check.
 
 The row carries a launch widget like the picker's (see below), so ←/→ cycle its model in place
-(`cycleEntryModel`, not on a `[live]` or `[pick]` row): on a fresh row from the plan's remembered model (see
-db.json), on a resume row from the session's own, where a change turns Enter into a hand-off. Each row keeps its own
-change while the selection moves. `N` hands a `[resume]` row's session off to a new one with the row's settings
-(`launchFromMain -HandOff`); on any other row it says why it can't (`getHandOffRefusal`). `H` re-reads the row, so
-its model list follows the new harness.
+(`cycleEntryModel`, not on a `[live]` or `[pick]` row): on a fresh row from the plan's remembered model for its
+phase (see db.json), on a resume row from the session's own, where a change turns Enter into a hand-off. Each row
+keeps its own change while the selection moves. `N` hands a `[resume]` row's session off to a new one with the row's
+settings (`launchFromMain -HandOff`); on any other row it says why it can't (`getHandOffRefusal`). `H` re-reads the
+row, so its model list follows the new harness.
 
 ## Launch keys: Enter, P, D
 
@@ -206,8 +206,9 @@ Under the list, one widget shows what a launch from the selected row will use (`
 
 It follows the selection (`pickFromList`'s `$onSelect` → `resetLaunchWidget`). On a session row it starts on the
 session's own harness and model, read from its log (`getSessionModel`, below), so `Enter: resume`. On the fresh row
-it starts on the entry's harness and the plan's remembered model (see db.json) when that harness's list has it,
-else `<default>`. Moving to another row discards a change, so returning to a session shows its own settings again.
+it starts on the entry's harness and the plan's remembered model for its phase (see db.json) when that harness's
+list has it, else `<default>`. Moving to another row discards a change, so returning to a session shows its own
+settings again.
 
 - **Model** — ←/→. The choices come from `Get-AgentModelList` when it's on PATH (an optional, de-supplied
   command) and covers the harness: cost-sorted, plus a trailing `<default>` (no `--model` arg — the harness
@@ -317,12 +318,14 @@ session's plan" below), so the record calls the link `continuedFrom`.
 
 ## db.json
 
-`~/prat/auto/context/db.json` — an array of `{planFile, cwd, sessionIds, harness, model}`. That is the whole
+`~/prat/auto/context/db.json` — an array of `{planFile, cwd, sessionIds, harness, models}`. That is the whole
 schema: `loadDb` projects to exactly these fields, so a legacy `state` field on disk is silently dropped
-and gone after the next save. `model` is the model of the plan's last fresh launch (fresh row, hand-off or
-branch-review run, from either screen; `null` for `<default>`), which the fresh row starts on; a resume doesn't
-change it. An entry from before it loads as `null`. `sessionIds` accumulate — they are never reset wholesale;
-sessions simply stop being offered once their jsonl disappears.
+and gone after the next save. `models` is a phase → model map (`refine`, `implement`, `plan`, `discuss`,
+`review`): the model of the plan's last fresh launch in each phase (fresh row, hand-off or branch-review run,
+from either screen; `null` for `<default>`), which that phase's fresh row starts on; a resume doesn't change it.
+An entry from before it loads as `null`. `loadDb` self-migrates an old entry's single `model` into `models`
+with that model for every phase. `sessionIds` accumulate — they are never reset wholesale; sessions simply stop
+being offered once their jsonl disappears.
 
 On startup, entries whose plan file no longer exists are dropped (`loadLauncherDb`). The `end-plan` skill
 relies on this: deleting the plan file is how a finished plan leaves the launcher.
@@ -430,6 +433,13 @@ After `cl` exits, pl rebuilds its context and re-enters the TUI with the exited 
 are the only real exits. Combined with accumulating `sessionIds`, this gives the instruction-reload cycle:
 quit CC → land in pl → Enter → resume that session, while its step is still in the plan and it's the only unspent
 one (see "Enter on the main screen" above).
+
+When the exited session handed off (`handedOff` in its record, written by `/tock` or `wrap-session`) and moved
+the plan's state to a new phase, pl auto-launches the next phase instead of waiting for Enter: it renders the
+list, shows a 1-second countdown ("Starting <phase> session with <model> in 1 s — any key cancels"), and launches
+if uncancelled. The auto-launch uses the same code as Enter (`launchFromMain`), so the per-phase remembered model
+applies. A `wrap-session` hand-off that leaves the state unchanged gets no auto-launch. A `/wrap` close doesn't
+hand off, so it gets no auto-launch either.
 
 A failure has to survive that re-entry to be readable, which is what `buildChildCommand`'s trailing
 `exit $LASTEXITCODE` is for: pwsh adopts that variable as its own exit code only when the
