@@ -204,6 +204,13 @@ this scale; both are precious. The ~5 seconds is how long I'll wait before switc
 It's no reason to end a turn early: when the work depends on an external process (an install, a
 build, a deployment), waiting for it costs me nothing extra.
 
+The same holds at a smaller scale for waits in interactive tools (a redraw, a launch, a command's
+response): below 100 ms is fine, 120–400 ms is slow, and 500 ms or more is like molasses. The gaps
+between bands are deliberate, so a wait near a boundary doesn't flip between them. This is stricter
+than the industry's usual standard; adhere to it anyway. A slow wait I sit through, without having
+switched to something else, is a defect to fix or to track. A wait I've moved out of my innermost
+loop (e.g. tests an agent runs mid-turn) is judged on the turn's scale instead.
+
 The goal is few, high-value sync points rather than zero interruptions: some turns are worth far
 more than they cost (e.g. my turn after /reflect, which surfaces good and bad ideas from both agent
 and user). Batch low-value asks into the valuable sync points instead of adding turns.
