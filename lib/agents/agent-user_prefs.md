@@ -168,9 +168,8 @@ those operations to you. Follow that authorization's scope (repos, branches, and
 authorization for one repo or operation doesn't extend to others. When authorized, proceed
 without asking for permission.
 
-A plan's commit grant (see `plan-format`) is such an assignment: `/wrap` commits everything uncommitted in the
-granted repos, which overrides "the staged area is mine" for the close. I stash unrelated changes there first, so
-don't mention them.
+A plan's commit grant (see `plan-format`) is such an assignment: `/wrap` commits the files the step's commit
+proposals list, in the granted repos, which overrides "the staged area is mine" for those files.
 
 To view changes, run `git diff` (unstaged) and `git diff --cached` (staged) separately.
 
