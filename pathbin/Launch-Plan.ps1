@@ -1716,7 +1716,10 @@ function pickFromList($items, $labelFn, $title, [int] $initialSelected = 0, $onK
 
 function loadDb([string] $path) {
     if (-not (Test-Path $path)) { return @() }
-    $raw = Get-Content $path -Raw | ConvertFrom-Json
+    # -AsHashtable so that `models` is one: launchRow and resetLaunchWidget index it by phase, which a
+    # PSObject (what plain ConvertFrom-Json would give) answers with $null on a read and an error on a
+    # write. The entries themselves are reprojected below, so only this field's type changes.
+    $raw = Get-Content $path -Raw | ConvertFrom-Json -AsHashtable
     return @($raw | Where-Object { $_.planFile } | ForEach-Object {
         # Self-migrating: an old entry's single `model` becomes `models` with that model for every phase,
         # so each phase starts where it does today. `saveDb` writes only `models`.

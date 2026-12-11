@@ -1631,6 +1631,42 @@ Describe "launch widget" {
         $entry.models.refine    | Should -Be 'opus-x'
     }
 
+    # The second and later launches for a plan read the entry back from db.json, where ConvertFrom-Json
+    # makes `models` a PSObject. Both sites index it by phase, which a PSObject can't do.
+    It "the fresh row's model comes from the remembered models of an entry loaded from the db file" {
+        $plan = "$script:widgetPlansRoot/w-loaded-read.md"
+        Set-Content $plan @('# w', '', '## Step 1: first')
+        Set-Content "TestDrive:\db-models-loaded-read.json" `
+            "[{""planFile"":""$plan"",""cwd"":""C:/de"",""sessionIds"":[],""harness"":""mytool"",""models"":{""refine"":""opus-x""}}]"
+        $entry  = (loadDb "TestDrive:\db-models-loaded-read.json")[0]
+        $db     = [System.Collections.Generic.List[object]]::new(); $db.Add($entry)
+        $widget = newLaunchWidget $entry $db 'tick-tock'
+
+        resetLaunchWidget $widget @{ kind = 'fresh'; phase = 'refine'; widget = $widget }
+
+        getLaunchWidgetModel $widget | Should -Be 'opus-x'
+    }
+
+    It "a fresh launch records its phase's model on an entry loaded from the db file" {
+        $plan  = "$script:widgetPlansRoot/w-loaded-write.md"
+        Set-Content $plan @('# w', '', '## Step 1: first')
+        $null  = Set-PlanState -PlanFile $plan -State 'ready-to-implement'
+        Set-Content "TestDrive:\db-models-loaded-write.json" `
+            "[{""planFile"":""$plan"",""cwd"":""C:/de"",""sessionIds"":[],""harness"":""mytool"",""models"":{""refine"":""opus-x""}}]"
+        $entry  = (loadDb "TestDrive:\db-models-loaded-write.json")[0]
+        $db     = [System.Collections.Generic.List[object]]::new(); $db.Add($entry)
+        $widget = newLaunchWidget $entry $db 'tick-tock'
+        $row    = @{ kind = 'fresh'; phase = 'implement'; widget = $widget }
+        resetLaunchWidget $widget $row
+        # Pick the local model (index 0)
+        $widget.modelIndex = 0
+
+        $null = launchRow $db $entry $row 'implement' (Get-PlanState -PlanFile $plan)
+
+        $entry.models.implement | Should -Be 'local'
+        $entry.models.refine    | Should -Be 'opus-x'
+    }
+
     It "an unrecognized workflow is tick-tock, as endsRunAtPhaseBoundary reads it" {
         $widget = newWidget 'mytool' 'bogus'
 
