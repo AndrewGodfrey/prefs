@@ -58,14 +58,21 @@ function Get-AppliedLayoutsFromEditorParams([hashtable] $editorParams, [hashtabl
     return [ordered]@{ 'applied-layouts' = $entries }
 }
 
-function Invoke-FancyZonesEditorToggle {
+# Returns $false when the event doesn't exist: FancyZones creates it while running, so PowerToys is closed or
+# FancyZones is disabled.
+function Invoke-FancyZonesEditorToggle(
     # Shared with PowerToys' editor hotkey and CLI:
     # https://github.com/microsoft/PowerToys/blob/main/src/modules/fancyzones/FancyZonesCLI/CommandLine/Commands/OpenEditorCommand.cs
-    $event = [Threading.EventWaitHandle]::OpenExisting('Local\FancyZones-ToggleEditorEvent-1e174338-06a3-472b-874d-073b21c62f14')
+    [string] $eventName = 'Local\FancyZones-ToggleEditorEvent-1e174338-06a3-472b-874d-073b21c62f14') {
+    $event = $null
+    if (-not [Threading.EventWaitHandle]::TryOpenExisting($eventName, [ref]$event)) {
+        return $false
+    }
     try {
         if (!$event.Set()) {
             throw "Could not signal the FancyZones editor."
         }
+        return $true
     } finally {
         $event.Dispose()
     }
@@ -82,7 +89,8 @@ function Get-FancyZonesEditorParams([string] $editorParamsFile) {
     }
 
     $editor = $null
-    Invoke-FancyZonesEditorToggle
+    # Returns nothing when FancyZones isn't running: there is then no editor to refresh the monitor metadata.
+    if (-not (Invoke-FancyZonesEditorToggle)) { return $null }
     try {
         for ($attempt = 0; $attempt -lt 40; $attempt++) {
             $editor = Get-Process -Name "PowerToys.FancyZonesEditor" -ErrorAction SilentlyContinue
@@ -97,7 +105,8 @@ function Get-FancyZonesEditorParams([string] $editorParamsFile) {
         }
         throw "FancyZones did not refresh monitor metadata. Enable FancyZones and re-run deploy."
     } finally {
-        Invoke-FancyZonesEditorToggle
+        # Ignored: FancyZones having exited since the first toggle takes its editor with it, so there is nothing to close.
+        $null = Invoke-FancyZonesEditorToggle
         if ($editor) {
             for ($attempt = 0; $attempt -lt 100; $attempt++) {
                 if (!(Get-Process -Id $editor.Id -ErrorAction SilentlyContinue)) { break }
@@ -122,6 +131,12 @@ function Get-FancyZonesDeploymentLayouts([hashtable] $customLayouts) {
 
 function Install-FancyZonesLayouts($stage, [string] $fancyZonesDir) {
     $editorParams = Get-FancyZonesEditorParams "$fancyZonesDir\editor-parameters.json"
+    # Skipped rather than failed, so the rest of the deploy proceeds. Nothing is written, so a later deploy with
+    # FancyZones running applies the layouts in full.
+    if (-not $editorParams) {
+        Write-Warning "FancyZones isn't running, so its layouts were not deployed. Start PowerToys (FancyZones enabled) and re-run deploy."
+        return
+    }
     $customLayoutsText = Get-Content -Raw "$PSScriptRoot\fancyZones\custom-layouts.json"
     $layouts = @(Get-FancyZonesDeploymentLayouts (ConvertFrom-Json $customLayoutsText -AsHashtable))
     Install-JsonToFile $stage "$fancyZonesDir\custom-layouts.json" $customLayoutsText -BackupFile

@@ -78,6 +78,21 @@ Describe "Set-PowerToysEnabledModules" {
     }
 }
 
+Describe "Invoke-FancyZonesEditorToggle" {
+    It "signals the editor event when FancyZones has created it" {
+        $name = "Local\powerToysPrefsTest-$([guid]::NewGuid())"
+        $event = [Threading.EventWaitHandle]::new($false, [Threading.EventResetMode]::ManualReset, $name)
+        try {
+            Invoke-FancyZonesEditorToggle $name | Should -BeTrue
+            $event.WaitOne(0) | Should -BeTrue
+        } finally { $event.Dispose() }
+    }
+
+    It "reports false when FancyZones isn't running to have created the event" {
+        Invoke-FancyZonesEditorToggle "Local\powerToysPrefsTest-absent-$([guid]::NewGuid())" | Should -BeFalse
+    }
+}
+
 Describe "Get-FancyZonesEditorParams" {
     BeforeEach {
         $script:editorParamsFile = Join-Path $TestDrive "editor-parameters.json"
@@ -91,6 +106,7 @@ Describe "Get-FancyZonesEditorParams" {
                 '{"monitors":[{"monitor-number":97},{"monitor-number":98}]}' |
                     Set-Content $script:editorParamsFile
             }
+            $true
         }
         Mock Get-Process {
             if ($script:editorOpen) { [pscustomobject]@{ Id = 123 } }
@@ -101,6 +117,7 @@ Describe "Get-FancyZonesEditorParams" {
     It "requests fresh monitor metadata before reading it" {
         $result = Get-FancyZonesEditorParams $script:editorParamsFile
 
+        @($result).Count | Should -Be 1
         $result.monitors.'monitor-number' | Should -Be @(97, 98)
         $script:editorOpen | Should -Be $false
         Should -Invoke Get-Process -Exactly 1 -ParameterFilter { $Id -eq 123 }
@@ -157,6 +174,12 @@ Describe "Get-FancyZonesEditorParams" {
             Should -Throw "*no monitors*"
         $script:editorOpen | Should -Be $false
     }
+    It "returns nothing, and opens no editor, when FancyZones isn't running" {
+        Mock Invoke-FancyZonesEditorToggle { $false }
+
+        Get-FancyZonesEditorParams $script:editorParamsFile | Should -BeNullOrEmpty
+        Should -Invoke Invoke-FancyZonesEditorToggle -Exactly 1
+    }
 }
 
 Describe "Get-FancyZonesDeploymentLayouts" {
@@ -212,6 +235,16 @@ Describe "Install-FancyZonesLayouts" {
         Should -Invoke Get-FancyZonesEditorParams -Exactly 1 -ParameterFilter {
             $editorParamsFile -eq (Join-Path $dir "editor-parameters.json")
         }
+    }
+    It "warns and writes nothing when FancyZones isn't running" {
+        Mock Get-FancyZonesEditorParams { $null }
+        Mock Install-JsonToFile {}
+        Mock Write-Warning {}
+
+        Install-FancyZonesLayouts "stage" (Join-Path $TestDrive "FancyZones")
+
+        Should -Invoke Install-JsonToFile -Exactly 0
+        Should -Invoke Write-Warning -Exactly 1 -ParameterFilter { $Message -match 'FancyZones' }
     }
 }
 
