@@ -13,6 +13,94 @@ BeforeAll {
     }
 }
 
+# pl memoizes the registry, the sync-path config and session reads for its process's life (resetLauncherMemos). A
+# Describe that mocks what's under a memo resets it in BeforeEach, and in AfterAll so its mocked values don't leak
+# into later Describes. Pester has no root-level BeforeEach.
+Describe "launcher memos" {
+    BeforeEach { resetLauncherMemos }
+    AfterAll { resetLauncherMemos }
+
+    It "reads the harness registry once for pl's life" {
+        Mock Get-AgentHarnessDescriptors { @(@{ name = 'h1' }, @{ name = 'h2' }) }
+
+        $first  = getHarnessDescriptors
+        $second = getHarnessDescriptors
+        $one    = getHarnessDescriptor 'h2'
+
+        @($first.name)  | Should -Be @('h1', 'h2')
+        @($second.name) | Should -Be @('h1', 'h2')
+        $one.name       | Should -Be 'h2'
+        Should -Invoke Get-AgentHarnessDescriptors -Times 1 -Exactly
+    }
+
+    It "resolves the sync-path config once, but checks the path exists on every call" {
+        $syncDir = "$((Get-Item 'TestDrive:\').FullName.TrimEnd('\'))/sync-memo"
+        Mock readSyncPathConfig { @{ configured = $true; path = $syncDir } }
+
+        (getSyncPath).path | Should -BeNullOrEmpty   # not there yet
+        $null = New-Item -ItemType Directory $syncDir
+        (getSyncPath).path | Should -Be $syncDir
+
+        Should -Invoke readSyncPathConfig -Times 1 -Exactly
+    }
+
+    It "notes a missing sync-path config, once resolved" {
+        Mock readSyncPathConfig { @{ configured = $false; path = $null } }
+
+        $result = getSyncPath
+
+        $result.path   | Should -BeNullOrEmpty
+        $result.notice | Should -Match 'No sync-backed path configured'
+    }
+
+    It "reads the config script a layer provides, or reports none" {
+        $config = "$((Get-Item 'TestDrive:\').FullName.TrimEnd('\'))/Get-PlanTrackingConfig.ps1"
+        Set-Content $config "'C:/sync/here'"
+        function Resolve-PratLibFile { }   # a PATH script: shadowed so it can be mocked
+        Mock Resolve-PratLibFile { $config }
+
+        $found = readSyncPathConfig
+
+        $found.configured | Should -BeTrue
+        $found.path       | Should -Be 'C:/sync/here'
+
+        Mock Resolve-PratLibFile { $null }
+        (readSyncPathConfig).configured | Should -BeFalse
+    }
+
+    It "loads pl's console type through the compiled-type cache" {
+        $cacheDir = "$((Get-Item 'TestDrive:\').FullName.TrimEnd('\'))/compiledTypes"
+        Mock Get-CompiledTypeCacheDir -ModuleName PratBase { $cacheDir }
+
+        initLpConsoleType
+
+        foreach ($method in 'GetStdHandle', 'GetConsoleMode', 'SetConsoleMode', 'SetConsoleCtrlHandler') {
+            ('LpConsole' -as [type]).GetMethod($method) | Should -Not -BeNullOrEmpty
+        }
+        @(Get-ChildItem -LiteralPath $cacheDir -Filter 'LpConsole-*.dll') | Should -HaveCount 1
+    }
+
+    It "reads the model list once per rebuild, and afresh outside one" {
+        Mock tryInvokeAgentModelList { @{ claude = @{ small = @{ displayName = 'Haiku'; model = 'h'; relativeCost = 1 } } } }
+        Mock loadLauncherDb { [System.Collections.Generic.List[object]]::new() }
+        Mock Get-SessionRecords { @{} }
+        Mock saveDb { }
+        Mock attachEntryInfo { $script:inRebuild = @((getModelList 'claude'), (getModelList 'claude')) }
+        Mock getHarnessDescriptors { @() }
+        Mock getPlansDir { 'C:/plans' }
+        Mock getSyncPath { @{ path = $null; notice = $null } }
+        Mock readRunReport { $null }
+
+        $null = buildLauncherContext
+        Should -Invoke tryInvokeAgentModelList -Times 1 -Exactly
+        $script:inRebuild[1][0].model | Should -Be 'h'
+
+        $null = getModelList 'claude'
+        $null = getModelList 'claude'
+        Should -Invoke tryInvokeAgentModelList -Times 3 -Exactly
+    }
+}
+
 Describe "loadDb" {
     It "returns empty array when file doesn't exist" {
         @(loadDb "TestDrive:\nonexistent.json") | Should -HaveCount 0
@@ -785,19 +873,17 @@ Describe "session records" {
 
 Describe "getLiveHarnessProcs" {
     It "returns an empty array when no process by that name is found" {
-        Mock Get-CimInstance { }
+        Mock Get-ProcessCommandLine { }
 
         @(getLiveHarnessProcs 'copilot.exe') | Should -HaveCount 0
     }
 
-    It "queries by the given process name and projects the command line" {
-        $script:filterUsed = $null
-        Mock Get-CimInstance { param($Filter) $script:filterUsed = $Filter; [pscustomobject]@{CommandLine = 'claude.exe --session-id abc'} }
+    It "reads the processes by the registry's image name, without its .exe, and projects the command line" {
+        Mock Get-ProcessCommandLine { if ($Name -eq 'claude') { [pscustomobject]@{ Id = 1; Name = 'claude'; CommandLine = 'claude.exe --session-id abc' } } }
 
         $result = @(getLiveHarnessProcs 'claude.exe')
 
         $result[0].CommandLine | Should -Be 'claude.exe --session-id abc'
-        $script:filterUsed     | Should -Match 'claude\.exe'
     }
 }
 
@@ -1028,14 +1114,24 @@ Describe "getResumeArgs" {
 }
 
 Describe "getDefaultHarness" {
+    BeforeEach { resetLauncherMemos }
+    AfterAll { resetLauncherMemos }
     It "returns the first selected harness" {
         Mock Get-AgentHarnessContributions { harnessLayers @('customtool', 'claude') }
 
         getDefaultHarness | Should -Be 'customtool'
     }
+
+    It "returns the sole selected harness" {
+        Mock Get-AgentHarnessContributions { harnessLayers @('claude') }
+
+        getDefaultHarness | Should -Be 'claude'
+    }
 }
 
 Describe "getHarnessDescriptor" {
+    BeforeEach { resetLauncherMemos }
+    AfterAll { resetLauncherMemos }
     It "returns a selected built-in with prefs's properties" {
         Mock Get-AgentHarnessContributions { harnessLayers @('claude') }
 
@@ -1050,6 +1146,8 @@ Describe "getHarnessDescriptor" {
 }
 
 Describe "getHarnessDescriptors" {
+    BeforeEach { resetLauncherMemos }
+    AfterAll { resetLauncherMemos }
     It "includes the selected harnesses in selection order, with a higher layer's own harness" {
         Mock Get-AgentHarnessContributions { harnessLayers @('customtool', 'claude') @{ customtool = @{ pickerKey = 'X' } } }
 
@@ -2287,7 +2385,9 @@ Describe "openProject" {
         }
     }
 
+    AfterAll { resetLauncherMemos }
     BeforeEach {
+        resetLauncherMemos
         Mock saveDb { }
         Mock Write-Host { }
         Mock clearConsole { }
@@ -4684,6 +4784,226 @@ Describe "getSessionInfos" {
     }
 }
 
+# A harness with a sessionFiles adapter: pl stats the files, reads only the sessions it shows, and caches the reads.
+Describe "getSessionInfos, through the session cache" {
+    BeforeAll {
+        $script:cacheRoot = ((New-Item -ItemType Directory "TestDrive:\session-cache").FullName -replace '\\', '/').TrimEnd('/')
+    }
+
+    BeforeEach {
+        resetLauncherMemos
+        $script:logDir = "$script:cacheRoot/$([guid]::NewGuid())"
+        $null = New-Item -ItemType Directory $script:logDir
+        $script:infoReads  = [System.Collections.Generic.List[string]]::new()
+        $script:modelReads = [System.Collections.Generic.List[string]]::new()
+        # The session's files: its log, then an optional <sid>.idx that its summary is also read from (as claude's
+        # sessions-index.json is).
+        Mock getHarnessDescriptor { @{ name = 'mytool'
+            sessionFiles = { param($sid)
+                Get-Item -LiteralPath "$script:logDir/$sid.jsonl" -ErrorAction Ignore
+                Get-Item -LiteralPath "$script:logDir/$sid.idx" -ErrorAction Ignore }
+            sessionInfo  = { param($sid)
+                $script:infoReads.Add($sid)
+                $log = Get-Item -LiteralPath "$script:logDir/$sid.jsonl" -ErrorAction Ignore
+                if (-not $log) { return }
+                $idx = Get-Item -LiteralPath "$script:logDir/$sid.idx" -ErrorAction Ignore
+                $summary = (Get-Content -LiteralPath $log.FullName -Raw).Trim()
+                if ($idx) { $summary += ' / ' + (Get-Content -LiteralPath $idx.FullName -Raw).Trim() }
+                [pscustomobject]@{ sid = $sid; path = $log.FullName; lastActive = $log.LastWriteTime; summary = $summary } }
+            sessionModel = { param($path) $script:modelReads.Add($path); 'model-' + (Split-Path $path -LeafBase) }
+        } }
+
+        # A log whose content is $text, last written $minutesAgo minutes ago.
+        function writeLog([string] $sid, [string] $text, [int] $minutesAgo = 0) {
+            Set-Content -LiteralPath "$script:logDir/$sid.jsonl" $text
+            (Get-Item -LiteralPath "$script:logDir/$sid.jsonl").LastWriteTime = (Get-Date).AddMinutes(-$minutesAgo)
+        }
+    }
+    AfterAll { resetLauncherMemos }
+
+    It "reads only the most recent sessions asked for, by their log's last write" {
+        foreach ($i in 1..5) { writeLog "s$i" "text $i" (10 - $i) }
+
+        $infos = @(getSessionInfos @('s1', 's2', 's3', 's4', 's5', 's-nolog') 'mytool' -First 3)
+
+        @($infos.sid)       | Should -Be @('s5', 's4', 's3')
+        @($script:infoReads | Sort-Object) | Should -Be @('s3', 's4', 's5')
+    }
+
+    It "reads every session for a harness with no sessionFiles adapter, uncached" {
+        Mock getHarnessDescriptor { @{ name = 'legacy'; sessionInfo = { param($sid)
+            $script:infoReads.Add($sid)
+            [pscustomobject]@{ sid = $sid; lastActive = (Get-Date).AddMinutes(-[int] $sid.Substring(1)) } } } }
+
+        $first  = @(getSessionInfos @('s1', 's2', 's3', 's4') 'legacy' -First 2)
+        $null   = @(getSessionInfos @('s1', 's2', 's3', 's4') 'legacy' -First 2)
+
+        @($first.sid)           | Should -Be @('s1', 's2')
+        $script:infoReads.Count | Should -Be 8
+    }
+
+    It "doesn't re-read a session whose files are unchanged" {
+        writeLog 's1' 'one'
+
+        $first  = @(getSessionInfos @('s1') 'mytool')
+        $second = @(getSessionInfos @('s1') 'mytool')
+
+        $first[0].summary       | Should -Be 'one'
+        $second[0].summary      | Should -Be 'one'
+        $script:infoReads.Count | Should -Be 1
+    }
+
+    It "re-reads a log that grew, as a live session's does between reads" {
+        writeLog 's1' 'one'
+        $null = getSessionInfos @('s1') 'mytool'
+        $mtime = (Get-Item -LiteralPath "$script:logDir/s1.jsonl").LastWriteTime
+
+        Add-Content -LiteralPath "$script:logDir/s1.jsonl" 'more'
+        (Get-Item -LiteralPath "$script:logDir/s1.jsonl").LastWriteTime = $mtime   # the length alone changed
+        $info = @(getSessionInfos @('s1') 'mytool')[0]
+
+        $info.summary           | Should -Match 'more'
+        $script:infoReads.Count | Should -Be 2
+    }
+
+    It "re-reads a log whose last write changed, though its length didn't" {
+        writeLog 's1' 'one' 5
+        $null = getSessionInfos @('s1') 'mytool'
+
+        writeLog 's1' 'two' 1
+        $info = @(getSessionInfos @('s1') 'mytool')[0]
+
+        $info.summary           | Should -Be 'two'
+        $script:infoReads.Count | Should -Be 2
+    }
+
+    It "re-reads when another file the session's info depends on changes, appears or goes" {
+        writeLog 's1' 'one'
+        $null = getSessionInfos @('s1') 'mytool'
+
+        Set-Content -LiteralPath "$script:logDir/s1.idx" 'idx-a'
+        (@(getSessionInfos @('s1') 'mytool')[0]).summary | Should -Be 'one / idx-a'
+
+        Set-Content -LiteralPath "$script:logDir/s1.idx" 'idx-bb'
+        (@(getSessionInfos @('s1') 'mytool')[0]).summary | Should -Be 'one / idx-bb'
+
+        Remove-Item -LiteralPath "$script:logDir/s1.idx"
+        (@(getSessionInfos @('s1') 'mytool')[0]).summary | Should -Be 'one'
+
+        $script:infoReads.Count | Should -Be 4
+    }
+
+    It "re-reads a log that moved, though its length and last write are the same" {
+        writeLog 's1' 'one'
+        $null = getSessionInfos @('s1') 'mytool'
+
+        $moved = "$script:cacheRoot/$([guid]::NewGuid())"
+        $null = New-Item -ItemType Directory $moved
+        Move-Item -LiteralPath "$script:logDir/s1.jsonl" "$moved/s1.jsonl"
+        $script:logDir = $moved
+        $info = @(getSessionInfos @('s1') 'mytool')[0]
+
+        $info.path              | Should -Be (Get-Item -LiteralPath "$moved/s1.jsonl").FullName
+        $script:infoReads.Count | Should -Be 2
+    }
+
+    It "caches the session's model with its info, and re-reads both after a change" {
+        writeLog 's1' 'one' 5
+        $info = @(getSessionInfos @('s1') 'mytool')[0]
+        getSessionModel 'mytool' $info | Should -Be 'model-s1'
+        $info = @(getSessionInfos @('s1') 'mytool')[0]
+        getSessionModel 'mytool' $info | Should -Be 'model-s1'
+        $script:modelReads.Count | Should -Be 1
+
+        writeLog 's1' 'two' 1
+        $info = @(getSessionInfos @('s1') 'mytool')[0]
+        getSessionModel 'mytool' $info | Should -Be 'model-s1'
+
+        $script:modelReads.Count | Should -Be 2
+    }
+
+    It "after a rebuild, holds only the sessions that rebuild looked up" {
+        writeLog 's1' 'one'
+        writeLog 's2' 'two'
+        $null = getSessionInfos @('s1', 's2') 'mytool'
+        Mock loadLauncherDb { [System.Collections.Generic.List[object]]::new() }
+        Mock Get-SessionRecords { @{} }
+        Mock saveDb { }
+        Mock attachEntryInfo { $null = getSessionInfos @('s1') 'mytool' }
+        Mock getHarnessDescriptors { @() }
+        Mock getPlansDir { 'C:/plans' }
+        Mock getSyncPath { @{ path = $null; notice = $null } }
+        Mock readRunReport { $null }
+
+        $null = buildLauncherContext
+        $script:infoReads.Clear()
+        $null = getSessionInfos @('s1', 's2') 'mytool'
+
+        @($script:infoReads) | Should -Be @('s2')
+    }
+}
+
+Describe "getShownSessions, over cached session reads" {
+    BeforeEach {
+        resetLauncherMemos
+        $script:shownDir = ((New-Item -ItemType Directory "TestDrive:\shown-$([guid]::NewGuid())").FullName -replace '\\', '/').TrimEnd('/')
+        Set-Content -LiteralPath "$script:shownDir/s1.jsonl" 'log'
+        $script:infoReads = 0
+        Mock getHarnessDescriptor { @{ name = 'mytool'
+            sessionFiles = { param($sid) Get-Item -LiteralPath "$script:shownDir/$sid.jsonl" -ErrorAction Ignore }
+            sessionInfo  = { param($sid)
+                $script:infoReads++
+                $log = Get-Item -LiteralPath "$script:shownDir/$sid.jsonl"
+                [pscustomobject]@{ sid = $sid; path = $log.FullName; lastActive = $log.LastWriteTime } } } }
+    }
+    AfterAll { resetLauncherMemos }
+
+    It "judges spent afresh each time, from the record, while the session's info comes from the cache" {
+        $entry = [pscustomobject]@{ planFile = 'C:/plans/p.md'; cwd = 'C:/de'; sessionIds = @('s1'); harness = 'mytool' }
+        $planState = @{ StepHeadings = @('Step 1: x'); StateChanged = $null }
+        $script:record = @{ steps = @('Step 1') }
+        Mock Get-SessionRecord { $script:record }
+
+        $before = @(getShownSessions $entry $planState)
+        $script:record = @{ steps = @('Step 1'); handedOff = '2026-12-12T00:00:00Z' }
+        $after = @(getShownSessions $entry $planState)
+
+        $before[0].spent    | Should -BeFalse
+        $after[0].spent     | Should -BeTrue
+        $script:infoReads   | Should -Be 1
+    }
+
+    It "reads only the 3 sessions it shows" {
+        foreach ($sid in 's2', 's3', 's4') { Set-Content -LiteralPath "$script:shownDir/$sid.jsonl" 'log' }
+        foreach ($i in 1..4) { (Get-Item -LiteralPath "$script:shownDir/s$i.jsonl").LastWriteTime = (Get-Date).AddMinutes(-$i) }
+        $entry = [pscustomobject]@{ planFile = 'C:/plans/p.md'; cwd = 'C:/de'; sessionIds = @('s1', 's2', 's3', 's4'); harness = 'mytool' }
+        Mock Get-SessionRecord { $null }
+
+        $shown = @(getShownSessions $entry @{ StepHeadings = @('Step 1: x'); StateChanged = $null })
+
+        @($shown.info.sid) | Should -Be @('s1', 's2', 's3')
+        $script:infoReads  | Should -Be 3
+    }
+
+    It "serves the idle tick's refresh of a touched plan from the cache" {
+        $plan = "$script:shownDir/plan.md"
+        Set-Content -LiteralPath $plan @('# plan', '', '## Step 1: x')
+        $db = [System.Collections.Generic.List[object]]::new()
+        $db.Add([pscustomobject]@{ planFile = $plan; cwd = 'C:/de'; sessionIds = @('s1'); harness = 'mytool' })
+        Mock Get-SessionRecord { $null }
+        Mock Get-SessionRecords { @{} }
+        Mock tryInvokeAgentModelList { $null }
+        attachEntryInfo $db
+        $null = refreshIfChanged $db   # records the plan's mtime
+
+        (Get-Item -LiteralPath $plan).LastWriteTime = (Get-Date).AddMinutes(1)
+        refreshIfChanged $db | Should -BeTrue
+
+        $db[0].enterRow.widget | Should -Not -BeNullOrEmpty
+        $script:infoReads      | Should -Be 1
+    }
+}
+
 Describe "getSessionModel" {
     It "asks the harness's adapter, with the session's log path" {
         Mock getHarnessDescriptor { @{ name = 'mytool'; sessionModel = { param($path) "model of $path" } } }
@@ -5140,6 +5460,8 @@ Describe "changeState" {
 }
 
 Describe "getHarnessPickerOptions" {
+    BeforeEach { resetLauncherMemos }
+    AfterAll { resetLauncherMemos }
     It "includes a selected built-in at its key" {
         Mock Get-AgentHarnessContributions { harnessLayers @('claude') }
 
@@ -5166,7 +5488,9 @@ Describe "getHarnessPickerOptions" {
 }
 
 Describe "changeHarness" {
+    AfterAll { resetLauncherMemos }
     BeforeEach {
+        resetLauncherMemos
         Mock saveDb { }
         Mock Write-Host { }
         Mock clearConsole { }

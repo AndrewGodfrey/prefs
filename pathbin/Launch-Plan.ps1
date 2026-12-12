@@ -24,9 +24,20 @@ $script:branchReviewLaunchTimeoutSeconds = 3 * 60 * 60
 # code a child can carry (0..65535, plus 1 from a launch that never started), so the loop can tell a
 # timeout apart from a real crash.
 $script:launchTimeoutSentinel = -2147483648
+
+# What pl memoizes; see the function each one names.
+function resetLauncherMemos {
+    $script:harnessDescriptorsMemo = $null   # getHarnessDescriptors
+    $script:syncPathConfigMemo     = $null   # getSyncPath
+    $script:modelListMemo          = $null   # getModelTable
+    $script:sessionCache           = @{}     # getCachedSessionInfo
+    $script:sessionCacheSeen       = $null   # beginSessionCacheRound
+}
+resetLauncherMemos
+
 function main {
-    saveConsoleMode
     Import-Module "$home/prat/lib/PratBase/PratBase.psd1" -ErrorAction Ignore
+    saveConsoleMode
 
     $lastPlan = $null
     while ($true) {
@@ -38,37 +49,44 @@ function main {
 }
 
 function buildLauncherContext {
-    $db = loadLauncherDb $dbPath
-    # Before the live scan: a live session whose record names a plan makes that plan live.
-    attachSessionRecords $db (Get-SessionRecords)
+    $script:modelListMemo = @{}
+    beginSessionCacheRound
+    try {
+        $db = loadLauncherDb $dbPath
+        # Before the live scan: a live session whose record names a plan makes that plan live.
+        attachSessionRecords $db (Get-SessionRecords)
 
-    # For tracking, we arrange for the session id to be on the harness's command line.
-    $liveSessionIds = [System.Collections.Generic.HashSet[string]]::new()
-    $orphans        = [System.Collections.Generic.List[string]]::new()
-    $sessionHarness = @{}
-    foreach ($h in (getHarnessDescriptors)) {
-        if (-not $h.liveProcessName) { continue }
-        resolveHarnessSessions $db (getLiveSessionRecords $h.name $h.liveProcessName $h.liveCmdlineFilter) $liveSessionIds $orphans $sessionHarness ([bool] $h.liveCwdMatch)
+        # For tracking, we arrange for the session id to be on the harness's command line.
+        $liveSessionIds = [System.Collections.Generic.HashSet[string]]::new()
+        $orphans        = [System.Collections.Generic.List[string]]::new()
+        $sessionHarness = @{}
+        foreach ($h in (getHarnessDescriptors)) {
+            if (-not $h.liveProcessName) { continue }
+            resolveHarnessSessions $db (getLiveSessionRecords $h.name $h.liveProcessName $h.liveCmdlineFilter) $liveSessionIds $orphans $sessionHarness ([bool] $h.liveCwdMatch)
+        }
+
+        saveDb $db $dbPath
+        attachEntryInfo $db
+
+        $notices = [System.Collections.Generic.List[string]]::new()
+
+        if (-not (getPlansDir)) { $notices.Add('No plans directory configured — O and R unavailable. Provide lib/agents/Get-PlansDir.ps1 in your de repo.') }
+
+        $syncResult = getSyncPath
+        $syncPath   = $syncResult.path
+        if ($syncResult.notice -and -not $NoSyncBackedWarning) { $notices.Add($syncResult.notice) }
+        $crossFlags = @()
+        if ($syncPath) {
+            updatePresenceFile $db $syncPath
+            $crossFlags = getCrossMachineFlags $syncPath
+        }
+
+        return @{ db = $db; liveSessionIds = $liveSessionIds; orphans = $orphans; crossFlags = $crossFlags; notices = $notices
+                  sessionHarness = $sessionHarness; runReport = (readRunReport) }
+    } finally {
+        $script:modelListMemo = $null
+        endSessionCacheRound
     }
-
-    saveDb $db $dbPath
-    attachEntryInfo $db
-
-    $notices = [System.Collections.Generic.List[string]]::new()
-
-    if (-not (getPlansDir)) { $notices.Add('No plans directory configured — O and R unavailable. Provide lib/agents/Get-PlansDir.ps1 in your de repo.') }
-
-    $syncResult = getSyncPath
-    $syncPath   = $syncResult.path
-    if ($syncResult.notice -and -not $NoSyncBackedWarning) { $notices.Add($syncResult.notice) }
-    $crossFlags = @()
-    if ($syncPath) {
-        updatePresenceFile $db $syncPath
-        $crossFlags = getCrossMachineFlags $syncPath
-    }
-
-    return @{ db = $db; liveSessionIds = $liveSessionIds; orphans = $orphans; crossFlags = $crossFlags; notices = $notices
-              sessionHarness = $sessionHarness; runReport = (readRunReport) }
 }
 
 function loadLauncherDb([string] $path) {
@@ -115,7 +133,12 @@ function refreshIfChanged($db) {
     }
     if (-not $touched.Count) { return $false }
     attachSessionRecords $db (Get-SessionRecords)
-    foreach ($entry in $touched) { updateEntryInfo $entry }
+    $script:modelListMemo = @{}
+    try {
+        foreach ($entry in $touched) { updateEntryInfo $entry }
+    } finally {
+        $script:modelListMemo = $null
+    }
     return $true
 }
 
@@ -776,7 +799,7 @@ function getRecentSessionInfos($entry, $sids) {
         if (-not $byHarness.Contains("$harness")) { $byHarness["$harness"] = [System.Collections.Generic.List[string]]::new() }
         $byHarness["$harness"].Add($sid)
     }
-    $infos = @(foreach ($harness in $byHarness.Keys) { getSessionInfos $byHarness[$harness] -harness $harness })
+    $infos = @(foreach ($harness in $byHarness.Keys) { getSessionInfos $byHarness[$harness] -harness $harness -First 3 })
     return @($infos | Sort-Object lastActive -Descending | Select-Object -First 3)
 }
 
@@ -1229,8 +1252,7 @@ $script:savedConsoleInMode  = $null
 $script:savedConsoleOutMode = $null
 
 function initLpConsoleType {
-    if ($null -eq ('LpConsole' -as [type])) {
-        Add-Type @"
+    Import-CompiledType -Name LpConsole -Source @"
 using System;
 using System.Runtime.InteropServices;
 public class LpConsole {
@@ -1246,7 +1268,6 @@ public class LpConsole {
     public static extern bool SetConsoleCtrlHandler(IntPtr HandlerRoutine, bool Add);
 }
 "@
-    }
 }
 
 function saveConsoleMode {
@@ -1535,23 +1556,81 @@ function showLaunchError([int] $exitCode) {
     }
 }
 
-# Resumable-session lookup, through the harness's own session-log adapter (its registry entry's sessionInfo,
-# which knows where its logs are and how to read them): a session is resumable when the adapter finds its log.
-# Most recently active first.
-function getSessionInfos($sessionIds, [string] $harness) {
+# Resumable-session lookup, through the harness's own session-log adapters (its registry entry's sessionInfo, which
+# knows where its logs are and how to read them): a session is resumable when the adapter finds its log. Most
+# recently active first; with -First, only that many. A harness with a sessionFiles adapter has its sessions' files
+# stat'ed, and only the -First most recent read, through the session cache (getCachedSessionInfo). One without it has
+# every session read, uncached: a layer pl can't see may register such a harness.
+function getSessionInfos($sessionIds, [string] $harness, [int] $First = 0) {
     $descriptor = getHarnessDescriptor $harness
     if (-not $descriptor -or -not $descriptor.sessionInfo) { return @() }
-    $infos = @(foreach ($sid in @($sessionIds | Where-Object { $_ })) { & $descriptor.sessionInfo $sid })
-    return @($infos | Where-Object { $_ } | Sort-Object lastActive -Descending)
+    $sids = @($sessionIds | Where-Object { $_ })
+    if (-not $descriptor.sessionFiles) {
+        $infos = @(foreach ($sid in $sids) { & $descriptor.sessionInfo $sid })
+        $infos = @($infos | Where-Object { $_ } | Sort-Object lastActive -Descending)
+        if ($First -gt 0) { $infos = @($infos | Select-Object -First $First) }
+        return $infos
+    }
+    $candidates = @(foreach ($sid in $sids) {
+        $files = @(& $descriptor.sessionFiles $sid)
+        if ($files.Count) { [pscustomobject]@{ sid = $sid; files = $files; lastActive = $files[0].LastWriteTime } }
+    })
+    $result = [System.Collections.Generic.List[object]]::new()
+    foreach ($candidate in ($candidates | Sort-Object lastActive -Descending)) {
+        if ($First -gt 0 -and $result.Count -ge $First) { break }
+        $info = getCachedSessionInfo $descriptor $candidate.sid $candidate.files
+        if ($info) { $result.Add($info) }
+    }
+    return $result.ToArray()
+}
+
+# The session cache: per session id, the sessionInfo adapter's result (and, once asked, sessionModel's) with the stat
+# of the files sessionFiles named when it was read. An entry is valid while the same files, by path, still have the
+# length and last write they had then, compared against the stat its caller just took. The stat precedes the read,
+# so a log appended to mid-read has grown past the recorded length by the next lookup and is re-read.
+# Blind spots: an in-place rewrite that keeps both the length and the last write (within the volume's timestamp
+# resolution), and a restored old last write (copy and sync tools preserve it; a synced change usually changes the
+# length too). An edit to an adapter's code while pl runs takes a pl restart, as the registry memo does. pl derives other things from the
+# cached reads (sessionIsSpent also reads the record and the plan's state); those are recomputed every rebuild.
+# Lifetime: pl's process. A rebuild drops the entries it didn't look up (endSessionCacheRound).
+function getCachedSessionInfo($descriptor, [string] $sid, $files) {
+    $stamp = (@(foreach ($f in $files) { "$($f.FullName)|$($f.Length)|$($f.LastWriteTimeUtc.Ticks)" })) -join "`n"
+    if ($null -ne $script:sessionCacheSeen) { $null = $script:sessionCacheSeen.Add($sid) }
+    $cached = $script:sessionCache[$sid]
+    if ($cached -and $cached.stamp -eq $stamp) { return $cached.info }
+    $info = & $descriptor.sessionInfo $sid
+    $script:sessionCache[$sid] = @{ stamp = $stamp; info = $info; hasModel = $false; model = $null }
+    return $info
+}
+
+# A rebuild's bounds for the session cache: entries it doesn't look up between the two are dropped at the end, so the
+# cache holds only listed sessions, and a deleted log's entry goes.
+function beginSessionCacheRound {
+    $script:sessionCacheSeen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+}
+
+function endSessionCacheRound {
+    if ($null -eq $script:sessionCacheSeen) { return }
+    foreach ($sid in @($script:sessionCache.Keys)) {
+        if (-not $script:sessionCacheSeen.Contains($sid)) { $script:sessionCache.Remove($sid) }
+    }
+    $script:sessionCacheSeen = $null
 }
 
 # The model a session last ran with: what a resume would run, so the launch widget can show it. $null when its log
-# doesn't say. Read through the harness's adapter (its registry entry's sessionModel), as getSessionInfos is.
+# doesn't say. Read through the harness's adapter (its registry entry's sessionModel), as getSessionInfos is. An info
+# that the session cache returned has its model cached with it.
 function getSessionModel([string] $harness, $info) {
     if (-not $info.path) { return $null }
     $descriptor = getHarnessDescriptor $harness
     if (-not $descriptor -or -not $descriptor.sessionModel) { return $null }
-    return & $descriptor.sessionModel $info.path
+    $cached = if ($info.sid) { $script:sessionCache[$info.sid] }
+    if (-not $cached -or -not [object]::ReferenceEquals($cached.info, $info)) { return & $descriptor.sessionModel $info.path }
+    if (-not $cached.hasModel) {
+        $cached.model    = & $descriptor.sessionModel $info.path
+        $cached.hasModel = $true
+    }
+    return $cached.model
 }
 
 function getAvailablePlanFiles([string] $plansDir) {
@@ -1755,10 +1834,11 @@ function saveDb($db, [string] $path) {
 
 # --- Process detection ---
 
-# Thin wrapper (mockable in tests) over the process command-line query, parameterized by process
-# name so claude.exe and copilot.exe scans share this one implementation.
+# Thin wrapper (mockable in tests) over the process command-line query, parameterized by the registry's process image
+# name (e.g. 'claude.exe') so every harness's scan shares this one implementation. Get-ProcessCommandLine (PratBase)
+# reads them natively, much faster than a CIM query.
 function getLiveHarnessProcs([string] $processName) {
-    Get-CimInstance Win32_Process -Filter "Name='$processName'" -ErrorAction Ignore |
+    Get-ProcessCommandLine -Name ($processName -replace '\.exe$', '') |
         ForEach-Object { [pscustomobject]@{ CommandLine = $_.CommandLine } }
 }
 
@@ -1855,12 +1935,15 @@ function getResumeArgs([string] $harness, [string] $sid) {
 
 # Only the harnesses the layers select (agentHarnesses.ps1). One that a layer describes but no layer
 # selects is fully inactive: not offered, not live-scanned, not resumable.
+# Memoized for pl's life (resetLauncherMemos): resolving it re-runs every layer's harnesses_*.ps1, ~11 ms, and a
+# rebuild asks ~14 times. An edit to a registry file while pl runs takes a pl restart.
 function getHarnessDescriptors {
-    return @(Get-AgentHarnessDescriptors)
+    if ($null -eq $script:harnessDescriptorsMemo) { $script:harnessDescriptorsMemo = @(Get-AgentHarnessDescriptors) }
+    return $script:harnessDescriptorsMemo
 }
 
 function getDefaultHarness {
-    return (getHarnessDescriptors)[0].name
+    return @(getHarnessDescriptors)[0].name
 }
 
 # $null unless $harness is selected.
@@ -1892,11 +1975,20 @@ function tryInvokeAgentModelList {
     return & Get-AgentModelList
 }
 
+# The model list, read once per rebuild while one is in progress ($script:modelListMemo, set by buildLauncherContext
+# and refreshIfChanged) and afresh otherwise. Not kept for pl's life: it's a file the user edits as models change,
+# and a stale list would launch a model that's since been renamed.
+function getModelTable {
+    if ($null -eq $script:modelListMemo) { return tryInvokeAgentModelList }
+    if (-not $script:modelListMemo.ContainsKey('table')) { $script:modelListMemo.table = tryInvokeAgentModelList }
+    return $script:modelListMemo.table
+}
+
 # Cost-sorted model choices for $harness, plus a trailing <default> (model = $null — "no --model
 # arg, let the harness apply its own default"). $null when the list command is absent or doesn't
 # cover this harness — callers then skip the model field entirely.
 function getModelList([string] $harness) {
-    $table = tryInvokeAgentModelList
+    $table = getModelTable
     if (-not $table -or -not $table.ContainsKey($harness)) { return $null }
     $list = [System.Collections.Generic.List[object]]::new()
     foreach ($e in ($table[$harness].GetEnumerator() | Sort-Object { $_.Value.relativeCost })) {
@@ -2104,12 +2196,20 @@ function getPlansDir {
 }
 
 function getSyncPath {
-    Import-Module "$home/prat/lib/PratBase/PratBase.psd1" -ErrorAction Ignore
-    $configScript = Resolve-PratLibFile 'lib/agents/Get-PlanTrackingConfig.ps1' -ErrorAction Ignore
-    if (-not $configScript) {
+    if ($null -eq $script:syncPathConfigMemo) { $script:syncPathConfigMemo = readSyncPathConfig }
+    if (-not $script:syncPathConfigMemo.configured) {
         return @{ path = $null; notice = 'No sync-backed path configured — cross-machine visibility unavailable. (Suppress with -NoSyncBackedWarning)' }
     }
-    return checkSyncPath (& $configScript)
+    return checkSyncPath $script:syncPathConfigMemo.path
+}
+
+# The configured sync path, memoized for pl's life by getSyncPath (resetLauncherMemos): an edit to the config while pl
+# runs takes a pl restart. Whether the path exists is checked on every rebuild (checkSyncPath).
+function readSyncPathConfig {
+    Import-Module "$home/prat/lib/PratBase/PratBase.psd1" -ErrorAction Ignore
+    $configScript = Resolve-PratLibFile 'lib/agents/Get-PlanTrackingConfig.ps1' -ErrorAction Ignore
+    if (-not $configScript) { return @{ configured = $false; path = $null } }
+    return @{ configured = $true; path = (& $configScript) }
 }
 
 function checkSyncPath($path) {

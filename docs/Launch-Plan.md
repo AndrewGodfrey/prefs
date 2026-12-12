@@ -466,7 +466,8 @@ older format, is treated as recent). Flagged plans show `⚠ other-machine` — 
 forking a workitem across machines.
 
 The sync-backed path is per-de-instance config (`Resolve-PratLibFile 'lib/agents/Get-PlanTrackingConfig.ps1'`).
-When unset, a warning notice appears; suppress with `-NoSyncBackedWarning`.
+When unset, a warning notice appears; suppress with `-NoSyncBackedWarning`. pl reads this config, and the harness
+registry, once per run: an edit to either takes effect at pl's next start.
 
 ### Known gap: cross-machine resume hazard
 
@@ -494,8 +495,11 @@ Deliberately deferred as of 2026-07; presence files carrying live session ids is
   adapters, scriptblocks that keep each harness's log location and format with its registry entry:
   `sessionInfo` (`{ param($sessionId) }` → the session's `sid`, `path`, `lastActive`, `summary`, and optionally
   `startedAt`/`accomplished`, or `$null` when it has no log) and `sessionModel` (`{ param($path) }` → the model it
-  last ran, as `Get-AgentModelList` names it where it can, or `$null`). prat supplies Claude Code's
+  last ran, as `Get-AgentModelList` names it where it can, or `$null`). An optional third, `sessionFiles`
+  (`{ param($sessionId) }` → the files the other two read for that session, as `FileInfo` items with the log first),
+  lets pl stat every listed session, read only the 3 most recent, and cache those reads until one of the files
+  changes. Without it, pl reads every listed session on every rebuild. prat supplies Claude Code's
   (`lib/agents/claudeSessionLog.ps1`); a layer that adds a harness supplies that harness's. A harness with no
-  `sessionInfo` is still launchable, just not resumable through pl. A third adapter, `resolveSessionId`
+  `sessionInfo` is still launchable, just not resumable through pl. Another adapter, `resolveSessionId`
   (`{ param($ref) }` → the full id of the one session a prefix names, or `$null`), is read at launch by
   `Invoke-AgentSession.ps1` rather than by pl (see "The session's plan").
