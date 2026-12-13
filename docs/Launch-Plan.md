@@ -220,9 +220,12 @@ settings again.
   it's for this launch only, since the entry's harness is what the fresh row starts on. The hand-off's own record
   names its harness, so pl lists it under the plan afterwards.
 - **Workflow** — `W`. Cycles `tick-tock` → `step-review` → `branch-review` (wraps), and writes immediately through
-  `Set-PlanState`; the launch's prompt and branch-review dispatch use the new value. Cycling into `branch-review`
-  runs the commit-grant prompt (`setCommitGrant`), the same flow the main list's `W` uses. The main-list `W`
-  screen stays as the repair path for a plan you haven't launched into yet.
+  `Set-PlanState`. The fresh row's phase is re-derived from the new value (`refreshFreshRowPhase`), since the
+  workflow decides where a phase boundary hands back: at `ready-for-refined-step-review`, `tick-tock` dispatches to
+  `review` and the other two to `implement`. The row's label names the moved phase, and the launch's prompt and
+  branch-review dispatch follow it. Cycling into `branch-review` runs the commit-grant prompt (`setCommitGrant`),
+  the same flow the main list's `W` uses. The main-list `W` screen stays as the repair path for a plan you haven't
+  launched into yet.
 
 Changing the harness or model on a session row turns Enter into a hand-off, and `Enter:` says so. There's no
 resume with a different model: a harness may refuse a provider switch on resume, and a switch within one is the

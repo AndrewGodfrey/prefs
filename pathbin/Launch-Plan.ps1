@@ -117,7 +117,7 @@ function updateEntryInfo($entry) {
     $planState = Get-PlanState -PlanFile $entry.planFile
     $target    = getEnterTarget (getShownSessions $entry $planState)
     $widget    = newLaunchWidget $entry $null $planState.Workflow
-    $row       = if ($target.kind -eq 'resume') { newSessionRow $entry $target.info $widget } else { @{ kind = 'fresh'; phase = (getLaunchPhase $planState 'Enter'); widget = $widget } }
+    $row       = if ($target.kind -eq 'resume') { newSessionRow $entry $target.info $widget } else { @{ kind = 'fresh'; launchKey = 'Enter'; phase = (getLaunchPhase $planState 'Enter'); widget = $widget } }
     resetLaunchWidget $widget $row
     $entry | Add-Member -NotePropertyName state -NotePropertyValue $planState.State -Force
     $entry | Add-Member -NotePropertyName nextStep -NotePropertyValue $planState.First -Force
@@ -891,13 +891,15 @@ function openProject($db, $entry, $liveSessionIds, [string] $launchKey = 'Enter'
 
     $planState = Get-PlanState -PlanFile $entry.planFile
     $shown     = if ($launchKey -ne 'D') { getShownSessions $entry $planState } else { @() }
-    $phase     = getLaunchPhase $planState $launchKey
 
     # Every launch from here goes through the picker (a single "(start fresh session)" row when there are no
     # sessions), so the launch widget's settings are always reachable. Each row carries the widget, so
     # the picker's key handler can change it in place; the widget follows the selection.
+    # The fresh row owns the phase this launch enters, and the key it was derived from: W can change the
+    # workflow after this point, and the phase follows the workflow as well as the state (getLaunchAction).
     $widget   = newLaunchWidget $entry $db $planState.Workflow
-    $freshRow = @{ kind = 'fresh'; phase = $phase; nextStep = $planState.First; widget = $widget }
+    $freshRow = @{ kind = 'fresh'; launchKey = $launchKey; phase = (getLaunchPhase $planState $launchKey)
+                   nextStep = $planState.First; widget = $widget }
 
     # The fresh row first, sessions below it: starting on a session row (one not spent) is the exception.
     $rows = [System.Collections.Generic.List[object]]::new()
@@ -910,11 +912,12 @@ function openProject($db, $entry, $liveSessionIds, [string] $launchKey = 'Enter'
     resetLaunchWidget $widget $rows[$initial]
 
     $idx = pickFromList $rows { param($r) buildLaunchRowLabel $r } (getSessionPickerTitle $entry.planFile) $initial `
-        { param($item, $key) handleLaunchRowKey $item $key } { param($item) getLaunchWidgetLines $item.widget } `
+        { param($item, $key) handleLaunchRowKey $item $key $freshRow } { param($item) getLaunchWidgetLines $item.widget } `
         { param($item) resetLaunchWidget $item.widget $item }
     if ($null -eq $idx) { return $false }
 
-    return launchRow $db $entry $rows[$idx] $phase $planState
+    # The fresh row's phase, not the one derived above: W may have moved it while the picker was open.
+    return launchRow $db $entry $rows[$idx] $freshRow.phase $planState
 }
 
 # The phase a fresh launch enters: the state's own (getLaunchAction) for Enter, or the fixed phase of P or D.
@@ -2138,9 +2141,10 @@ function advanceWidgetField($widget, [string] $field, [int] $direction) {
 # model list; W the plan's workflow (a plan-file write, prompting the commit grant on the transition into
 # branch-review). On the fresh row H also writes the entry's harness; on a session row it's for this launch only,
 # since the entry's harness is what the fresh row starts on. N on a session row picks it to hand off to a new
-# session with the shown settings (see launchRow). The phase doesn't cycle here — Enter/P/D are separate keys on
-# the outer list, chosen before the picker opens.
-function handleLaunchRowKey($row, $key) {
+# session with the shown settings (see launchRow). No key picks the phase — Enter/P/D are separate keys on the
+# outer list, chosen before the picker opens — but W moves it, since the workflow decides where a phase boundary
+# hands back, so it re-derives the phase of $freshRow (the picker's fresh row, whichever row W was pressed on).
+function handleLaunchRowKey($row, $key, $freshRow) {
     $widget = $row.widget
     switch ($key.Key) {
         'N' {
@@ -2154,6 +2158,7 @@ function handleLaunchRowKey($row, $key) {
         'W' {
             if (advanceWidgetField $widget 'workflow' 1) {
                 writeWorkflow $widget.entry.planFile $widget.entry.cwd $widget.workflowList[$widget.workflowIndex]
+                refreshFreshRowPhase $freshRow $widget.entry.planFile
                 return $true
             }
         }
@@ -2169,6 +2174,13 @@ function handleLaunchRowKey($row, $key) {
         }
     }
     return $false
+}
+
+# Re-derives the fresh row's phase, which its label names and its launch dispatches into, after W wrote a new
+# workflow. Reads the plan file back, so the state and the workflow it derives from come from one read — the
+# write landed a moment ago (writeWorkflow), and the phase follows both (getLaunchAction).
+function refreshFreshRowPhase($freshRow, [string] $planFile) {
+    $freshRow.phase = getLaunchPhase (Get-PlanState -PlanFile $planFile) $freshRow.launchKey
 }
 
 # <default> (a null model) contributes no --model arg; any other model becomes @('--model', $model).

@@ -1888,7 +1888,7 @@ Describe "launch widget" {
         $row    = freshRow $widget
         resetLaunchWidget $widget $row
 
-        handleLaunchRowKey $row ([pscustomobject]@{Key = 'W'}) | Should -BeTrue
+        handleLaunchRowKey $row ([pscustomobject]@{Key = 'W'}) $row | Should -BeTrue
 
         (Get-PlanState -PlanFile $plan).Workflow | Should -Be 'step-review'
         (getLaunchWidgetLines $widget)[1]        | Should -Be '  [W] workflow: step-review'
@@ -1903,7 +1903,7 @@ Describe "launch widget" {
         Mock getRepoBranch { 'myBranch' }
         Mock Read-Host { param($Prompt) if ($Prompt -match 'Branch') { '' } else { 'de, prat' } }
 
-        handleLaunchRowKey $row ([pscustomobject]@{Key = 'W'})
+        handleLaunchRowKey $row ([pscustomobject]@{Key = 'W'}) $row
 
         (Get-PlanState -PlanFile $plan).CommitBranch | Should -Be 'myBranch'
     }
@@ -2956,11 +2956,45 @@ Describe "openProject" {
         $plan  = newPlan 'widget-workflow' 'ready-to-refine'   # tick-tock
         $entry = newEntry $plan
         $db    = newDb $entry
-        Mock pickFromList { handleLaunchRowKey $items[0] ([pscustomobject]@{Key = 'W'}); return 0 }   # → step-review
+        Mock pickFromList { & $onKey $items[0] ([pscustomobject]@{Key = 'W'}); return 0 }   # → step-review
 
         openProject $db $entry @()
 
         $script:launched.rest | Should -Contain "Please refine (if needed) and implement the next step in $plan"
+    }
+
+    It "a workflow changed in the picker moves the phase the launch dispatches into" {
+        # ready-for-refined-step-review is the user's checkpoint under tick-tock (phase 'review'), and a
+        # step to implement under the two workflows that carry on past it - so W moves the phase itself,
+        # not just the prompt's wording. The key goes through the picker's own handler, as the user's does.
+        $plan  = newPlan 'workflow-phase' 'ready-for-refined-step-review'   # tick-tock
+        $entry = newEntry $plan
+        $db    = newDb $entry
+        Mock pickFromList {
+            & $onKey $items[0] ([pscustomobject]@{Key = 'W'})   # → step-review
+            & $onKey $items[0] ([pscustomobject]@{Key = 'W'})   # → branch-review
+            return 0
+        }
+
+        openProject $db $entry @()
+
+        $script:launched.rest | Should -Contain "Please do the next step in $plan"
+    }
+
+    It "a workflow changed in the picker moves the fresh row's phase, which its label names" {
+        $plan  = newPlan 'workflow-phase-label' 'ready-for-refined-step-review'   # tick-tock
+        $entry = newEntry $plan
+        $db    = newDb $entry
+        $script:pickerItems = $null
+        Mock pickFromList {
+            & $onKey $items[0] ([pscustomobject]@{Key = 'W'})   # → step-review
+            $script:pickerItems = $items
+            return $null
+        }
+
+        openProject $db $entry @()
+
+        $script:pickerItems[0].phase | Should -Be 'implement'
     }
 
     It "a skeleton with no steps: the plan intent, because there is no next step to refine" {
