@@ -70,7 +70,16 @@ function buildLauncherContext {
 
         $notices = [System.Collections.Generic.List[string]]::new()
 
-        if (-not (getPlansDir)) { $notices.Add('No plans directory configured — O and R unavailable. Provide lib/agents/Get-PlansDir.ps1 in your de repo.') }
+        $plansDir = getPlansDir
+        if (-not $plansDir) {
+            $notices.Add('No plans directory configured — O and R unavailable. Provide lib/agents/Get-PlansDir.ps1 in your de repo.')
+        } else {
+            $orphaned = @(getOrphanedCompanions $plansDir)
+            if ($orphaned.Count -gt 0) {
+                $names = ($orphaned | ForEach-Object { Split-Path $_ -Leaf }) -join ', '
+                $notices.Add("Companion file whose plan has gone — belongs in the plan's done dir: $names")
+            }
+        }
 
         $syncResult = getSyncPath
         $syncPath   = $syncResult.path
@@ -1643,6 +1652,24 @@ function getAvailablePlanFiles([string] $plansDir) {
         } |
         Select-Object -ExpandProperty FullName |
         ForEach-Object { normalizePath $_ })
+}
+
+# A companion file (`_background`, `_ref`, `_evidence`) belongs beside its plan, and moves with it into the
+# plan's done dir when the plan ends (the `end-plan` skill's step 3). One left behind shows up nowhere else: getAvailablePlanFiles filters
+# the suffixes out, so pl's lists stay silent about it however long it sits there.
+function getOrphanedCompanions([string] $plansDir) {
+    if (-not (Test-Path -LiteralPath $plansDir)) { return @() }
+    $base = normalizePath $plansDir
+    # EnumerateFiles rather than Get-ChildItem: 8ms against 24ms over the plans tree (227 .md files as of
+    # 2026-12), and this runs on every rebuild of the launcher's context.
+    return @([System.IO.Directory]::EnumerateFiles($plansDir, '*.md', 'AllDirectories') |
+        Where-Object { $_ -match '_(ref|background|evidence)\.md$' } |
+        ForEach-Object { normalizePath $_ } |
+        Where-Object {
+            $rel = $_.Substring($base.Length + 1)
+            if ($rel -match '(^|/)done/') { return $false }
+            -not (Test-Path -LiteralPath ($_ -replace '_(ref|background|evidence)\.md$', '.md'))
+        })
 }
 
 function openUntracked($db) {

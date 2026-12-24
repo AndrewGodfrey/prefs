@@ -500,6 +500,22 @@ Describe "buildLauncherContext" {
         $ctx.orphans               | Should -Not -Contain 'rec-1'
         isLive $ctx.db[0] $ctx.liveSessionIds | Should -BeTrue
     }
+    It "notices a companion file left behind by an ended plan, naming it" {
+        Mock loadLauncherDb { [System.Collections.Generic.List[object]]::new() }
+        Mock Get-SessionRecords { @{} }
+        Mock saveDb { }
+        Mock attachEntryInfo { }
+        Mock getHarnessDescriptors { @() }
+        Mock getPlansDir { 'C:/plans' }
+        Mock getSyncPath { @{ path = $null; notice = $null } }
+        Mock readRunReport { $null }
+        Mock getOrphanedCompanions { @('C:/plans/ended_background.md') }
+
+        $notices = @((buildLauncherContext).notices)
+
+        $notices.Count | Should -Be 1
+        $notices[0]    | Should -BeLike '*ended_background.md*'
+    }
 }
 
 Describe "displayState" {
@@ -5235,6 +5251,65 @@ Describe "getAvailablePlanFiles" {
     It "returns full path strings rather than FileInfo objects" {
         $result = getAvailablePlanFiles $script:plansDir
         $result | ForEach-Object { $_ | Should -BeOfType [string] }
+    }
+}
+
+Describe "getOrphanedCompanions" {
+    BeforeAll {
+        $script:orphanDir = (New-Item -ItemType Directory "TestDrive:\plans-orphan").FullName
+        $null = New-Item -ItemType Directory "$script:orphanDir/done/2026-Q3"
+        $null = New-Item -ItemType Directory "$script:orphanDir/later"
+        Set-Content "$script:orphanDir/ended_background.md"              ""   # its plan file is gone
+        Set-Content "$script:orphanDir/live.md"                          ""
+        Set-Content "$script:orphanDir/live_background.md"               ""
+        Set-Content "$script:orphanDir/ended_ref.md"                     ""
+        Set-Content "$script:orphanDir/ended_evidence.md"                ""
+        Set-Content "$script:orphanDir/closed_done.md"                   ""
+        Set-Content "$script:orphanDir/done/2026-Q3/moved_background.md"  ""
+        Set-Content "$script:orphanDir/done/2026-Q3/moved_done.md"        ""
+        Set-Content "$script:orphanDir/later/deferred.md"                 ""
+        Set-Content "$script:orphanDir/later/deferred_background.md"      ""
+    }
+
+    It "names a companion whose plan file is gone" {
+        $names = @(getOrphanedCompanions $script:orphanDir | ForEach-Object { Split-Path $_ -Leaf })
+
+        $names | Should -Contain 'ended_background.md'
+    }
+
+    It "covers the _ref and _evidence suffixes too" {
+        $names = @(getOrphanedCompanions $script:orphanDir | ForEach-Object { Split-Path $_ -Leaf })
+
+        $names | Should -Contain 'ended_ref.md'
+        $names | Should -Contain 'ended_evidence.md'
+    }
+
+    It "leaves a companion sitting beside its plan file alone, in any directory" {
+        $names = @(getOrphanedCompanions $script:orphanDir | ForEach-Object { Split-Path $_ -Leaf })
+
+        $names | Should -Not -Contain 'live_background.md'
+        $names | Should -Not -Contain 'deferred_background.md'
+    }
+
+    It "leaves a companion under done/ alone — that is where an ended plan's companions belong" {
+        $names = @(getOrphanedCompanions $script:orphanDir | ForEach-Object { Split-Path $_ -Leaf })
+
+        $names | Should -Not -Contain 'moved_background.md'
+    }
+
+    It "names only companion files, not plans or _done files" {
+        $names = @(getOrphanedCompanions $script:orphanDir | ForEach-Object { Split-Path $_ -Leaf })
+
+        $names | Should -Not -Contain 'closed_done.md'
+        $names | Should -Not -Contain 'live.md'
+    }
+
+    It "returns full path strings rather than FileInfo objects" {
+        @(getOrphanedCompanions $script:orphanDir) | ForEach-Object { $_ | Should -BeOfType [string] }
+    }
+
+    It "returns nothing for a plans dir that doesn't exist" {
+        @(getOrphanedCompanions "$script:orphanDir/nope") | Should -BeNullOrEmpty
     }
 }
 
