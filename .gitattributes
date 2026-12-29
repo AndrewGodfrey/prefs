@@ -1,0 +1,3 @@
+# To view the result of this configuration, use the command: git ls-files --eol
+
+* text=auto eol=lf
