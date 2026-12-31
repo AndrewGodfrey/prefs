@@ -333,6 +333,12 @@ being offered once their jsonl disappears.
 On startup, entries whose plan file no longer exists are dropped (`loadLauncherDb`). The `end-plan` skill
 relies on this: deleting the plan file is how a finished plan leaves the launcher.
 
+Several pl instances can run at once, and each saves a db it loaded earlier. So `saveDb` merges rather than
+overwrites: it re-reads the file and takes the db as this process last loaded or saved it as the base. A plan either
+side opened since the base is kept, and one either side closed stays closed. Session ids merge the same way. Any other
+field is this instance's value if it changed it, else the file's. The in-memory db then follows the merged result.
+Two saves in the same instant can still race; there's no file lock.
+
 ## The session's plan
 
 Every launch, fresh and resume, passes the plan to `cl` as `-PlanFile` (`launchCl`). `Invoke-AgentSession.ps1`

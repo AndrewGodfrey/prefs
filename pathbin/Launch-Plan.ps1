@@ -1823,7 +1823,18 @@ function pickFromList($items, $labelFn, $title, [int] $initialSelected = 0, $onK
 
 # --- Db ---
 
+# Every pl instance on the machine shares db.json, and each saves an in-memory db it loaded earlier, so a plain
+# overwrite loses whatever another instance wrote in between (a plan it opened, a session it launched). saveDb merges
+# instead: the db as this process last read or wrote it, per path, is the base each side's changes are measured from.
+$script:dbBase = @{}
+
 function loadDb([string] $path) {
+    $entries = @(readDbFile $path)
+    $script:dbBase[$path] = @($entries | ForEach-Object { projectDbEntry $_ })
+    return $entries
+}
+
+function readDbFile([string] $path) {
     if (-not (Test-Path $path)) { return @() }
     # -AsHashtable so that `models` is one: launchRow and resetLaunchWidget index it by phase, which a
     # PSObject (what plain ConvertFrom-Json would give) answers with $null on a read and an error on a
@@ -1845,21 +1856,121 @@ function loadDb([string] $path) {
     })
 }
 
+# Writes $db merged with what another instance saved since this process's base (mergeDbEntries), and brings $db (when
+# it's the launcher's List) to the merged result, so the next save measures from it. With no base for $path, the file
+# is taken as the base: a plain overwrite.
 function saveDb($db, [string] $path) {
     $null = New-Item -ItemType Directory -Path (Split-Path $path) -Force
-    # Project to the persisted fields — in-memory entries also carry a computed state property.
-    $persisted = @($db | ForEach-Object {
-        [pscustomobject]@{
-            planFile = $_.planFile
-            cwd      = $_.cwd
-            sessionIds = @($_.sessionIds)
-            harness  = if ($_.harness) { $_.harness } else { getDefaultHarness }
-            # Per-phase remembered models: the model of the plan's last fresh launch in each phase,
-            # which that phase's fresh row starts on (resetLaunchWidget).
-            models   = $_.models
+    $ours   = @($db | ForEach-Object { projectDbEntry $_ })
+    $theirs = @(readDbFile $path)
+    $base   = if ($script:dbBase.ContainsKey($path)) { $script:dbBase[$path] } else { $theirs }
+    $merged = mergeDbEntries $base $ours $theirs
+    (ConvertTo-Json -InputObject @($merged) -Depth 5) | Set-Content $path -Encoding UTF8
+    $script:dbBase[$path] = @($merged | ForEach-Object { projectDbEntry $_ })
+    if ($db -is [System.Collections.Generic.List[object]]) { syncDbInMemory $db $merged }
+}
+
+# A copy of an entry's persisted fields; in-memory entries also carry display-only ones (updateEntryInfo).
+function projectDbEntry($entry) {
+    [pscustomobject]@{
+        planFile   = $entry.planFile
+        cwd        = $entry.cwd
+        sessionIds = @($entry.sessionIds | Where-Object { $_ })
+        harness    = if ($entry.harness) { $entry.harness } else { getDefaultHarness }
+        # Per-phase remembered models: the model of the plan's last fresh launch in each phase,
+        # which that phase's fresh row starts on (resetLaunchWidget).
+        models     = if ($entry.models -is [hashtable]) { $entry.models.Clone() } else { $entry.models }
+    }
+}
+
+# Pure: the three-way merge of db entries, keyed by plan file. An entry either side removed since $base is gone; one
+# either side added is kept. Ours keep our order; theirs-only additions follow. Within an entry kept by both, session
+# ids merge the same way (mergeDbSet), and each other field is ours if we changed it, else theirs.
+function mergeDbEntries($base, $ours, $theirs) {
+    $baseBy   = indexDbEntries $base
+    $oursBy   = indexDbEntries $ours
+    $theirsBy = indexDbEntries $theirs
+    $merged   = [System.Collections.Generic.List[object]]::new()
+    foreach ($o in $ours) {
+        $key = getDbKey $o.planFile
+        $t   = $theirsBy[$key]
+        if ($t) { $merged.Add((mergeDbEntry $baseBy[$key] $o $t)) }
+        elseif (-not $baseBy.ContainsKey($key)) { $merged.Add($o) }
+    }
+    foreach ($t in $theirs) {
+        $key = getDbKey $t.planFile
+        if (-not $oursBy.ContainsKey($key) -and -not $baseBy.ContainsKey($key)) { $merged.Add($t) }
+    }
+    return ,$merged.ToArray()
+}
+
+function mergeDbEntry($b, $o, $t) {
+    [pscustomobject]@{
+        planFile   = $o.planFile
+        cwd        = pickDbField 'cwd' $b $o $t
+        sessionIds = mergeDbSet $b.sessionIds $o.sessionIds $t.sessionIds
+        harness    = pickDbField 'harness' $b $o $t
+        models     = pickDbField 'models' $b $o $t
+    }
+}
+
+# Ours when we changed it since the base (or there's no base entry: both sides added the plan), else theirs.
+function pickDbField([string] $field, $b, $o, $t) {
+    if (-not $b -or (getDbFieldText $o.$field) -ne (getDbFieldText $b.$field)) { return $o.$field }
+    return $t.$field
+}
+
+# A field's value as text to compare, with a hashtable's keys sorted, since their order is arbitrary.
+function getDbFieldText($value) {
+    if ($value -is [System.Collections.IDictionary]) {
+        $sorted = [ordered]@{}
+        foreach ($k in @($value.Keys) | Sort-Object) { $sorted[$k] = $value[$k] }
+        $value = $sorted
+    }
+    return ConvertTo-Json -InputObject $value -Compress -Depth 5
+}
+
+# Pure: the three-way merge of a set of strings, the same rule as mergeDbEntries': ours in our order, less what they
+# removed since $base, then what they added.
+function mergeDbSet($base, $ours, $theirs) {
+    $b = @($base); $t = @($theirs)
+    $merged = [System.Collections.Generic.List[string]]::new()
+    foreach ($x in @($ours)) { if (($x -in $t -or $x -notin $b) -and -not $merged.Contains($x)) { $merged.Add($x) } }
+    foreach ($x in $t) { if ($x -notin $b -and -not $merged.Contains($x)) { $merged.Add($x) } }
+    return ,$merged.ToArray()
+}
+
+function indexDbEntries($entries) {
+    $index = @{}
+    foreach ($e in @($entries)) { if ($e) { $index[(getDbKey $e.planFile)] = $e } }
+    return $index
+}
+
+function getDbKey([string] $planFile) { (normalizePath $planFile).ToLowerInvariant() }
+
+# Brings the launcher's in-memory db to $merged, keeping each surviving entry's object (it carries the display fields)
+# and showing an entry the other instance added as the rest are, until the next rebuild. A deleted plan's entry isn't
+# shown, as loadLauncherDb drops it.
+function syncDbInMemory($db, $merged) {
+    $current = indexDbEntries $db
+    $added   = [System.Collections.Generic.List[object]]::new()
+    $db.Clear()
+    foreach ($m in $merged) {
+        $entry = $current[(getDbKey $m.planFile)]
+        if ($entry) {
+            foreach ($field in 'cwd', 'sessionIds', 'harness', 'models') {
+                $entry | Add-Member -NotePropertyName $field -NotePropertyValue $m.$field -Force
+            }
+            $db.Add($entry)
+        } elseif (Test-Path -LiteralPath $m.planFile) {
+            $db.Add($m)
+            $added.Add($m)
         }
-    })
-    (ConvertTo-Json -InputObject $persisted -Depth 5) | Set-Content $path -Encoding UTF8
+    }
+    if ($added.Count) {
+        attachSessionRecords $added (Get-SessionRecords)
+        attachEntryInfo $added
+    }
 }
 
 # --- Process detection ---
