@@ -257,6 +257,115 @@ Describe "saveDb / loadDb round-trip" {
     }
 }
 
+# Two pl instances share db.json: each saves its in-memory db, which it loaded before the other's last write.
+Describe "saveDb alongside another pl instance" {
+    BeforeAll {
+        Mock Get-SessionRecords { @{} }
+        $script:sharedRoot = ((New-Item -ItemType Directory "TestDrive:\shared-db").FullName -replace '\\', '/').TrimEnd('/')
+        foreach ($name in 'a', 'b', 'c') { Set-Content "$sharedRoot/$name.md" "# $name" }
+
+        function sharedEntry([string] $name, [string[]] $sids = @(), [string] $cwd = 'C:/de', [string] $harness = 'claude') {
+            @{ planFile = "$sharedRoot/$name.md"; cwd = $cwd; sessionIds = @($sids); harness = $harness }
+        }
+        # The other instance's save: written straight to the file, since this process's saveDb is the one under test.
+        function writeAsOtherInstance([string] $path, $entries) {
+            ConvertTo-Json -InputObject @($entries) -Depth 5 | Set-Content $path
+        }
+    }
+
+    It "keeps a plan the other instance opened since this one loaded" {
+        $path = "$sharedRoot/db-opened.json"
+        writeAsOtherInstance $path @((sharedEntry a))
+        $db = loadLauncherDb $path
+        writeAsOtherInstance $path @((sharedEntry a), (sharedEntry b))
+
+        $db[0].sessionIds = @('mine')
+        saveDb $db $path
+
+        $saved = loadDb $path
+        @($saved.planFile)       | Should -Be @("$sharedRoot/a.md", "$sharedRoot/b.md")
+        @($saved[0].sessionIds)  | Should -Be @('mine')
+        @($db.planFile)          | Should -Be @("$sharedRoot/a.md", "$sharedRoot/b.md")
+        $db[1].PSObject.Properties['enterKind'] | Should -Not -BeNull   # shown like the rest, until the next rebuild
+    }
+
+    It "doesn't bring back a plan the other instance closed" {
+        $path = "$sharedRoot/db-closed.json"
+        writeAsOtherInstance $path @((sharedEntry a), (sharedEntry b))
+        $db = loadLauncherDb $path
+        writeAsOtherInstance $path @((sharedEntry a))
+
+        saveDb $db $path
+
+        @((loadDb $path).planFile) | Should -Be @("$sharedRoot/a.md")
+        @($db.planFile)            | Should -Be @("$sharedRoot/a.md")
+    }
+
+    It "a plan this instance closed stays closed" {
+        $path = "$sharedRoot/db-mine-closed.json"
+        writeAsOtherInstance $path @((sharedEntry a), (sharedEntry b))
+        $db = loadLauncherDb $path
+        writeAsOtherInstance $path @((sharedEntry a), (sharedEntry b @('theirs')))
+
+        $db.RemoveAt(1)
+        saveDb $db $path
+
+        @((loadDb $path).planFile) | Should -Be @("$sharedRoot/a.md")
+    }
+
+    It "merges session ids: each side's additions kept, each side's removals honoured" {
+        $path = "$sharedRoot/db-sids.json"
+        writeAsOtherInstance $path @((sharedEntry a @('s1', 's2')))
+        $db = loadLauncherDb $path
+        writeAsOtherInstance $path @((sharedEntry a @('s1', 's2', 'theirs')))
+
+        $db[0].sessionIds = @('s2', 'mine')   # dropped s1 (a refused resume), added a launch
+        saveDb $db $path
+
+        @((loadDb $path)[0].sessionIds) | Should -Be @('s2', 'mine', 'theirs')
+        @($db[0].sessionIds)            | Should -Be @('s2', 'mine', 'theirs')
+    }
+
+    It "a field this instance changed is its; one it left alone takes the other's change" {
+        $path = "$sharedRoot/db-fields.json"
+        writeAsOtherInstance $path @((sharedEntry a -cwd 'C:/one' -harness 'claude'))
+        $db = loadLauncherDb $path
+        writeAsOtherInstance $path @((sharedEntry a -cwd 'C:/two' -harness 'claude'))
+
+        $db[0].harness = 'copilot'
+        saveDb $db $path
+
+        $saved = (loadDb $path)[0]
+        $saved.cwd     | Should -Be 'C:/two'
+        $saved.harness | Should -Be 'copilot'
+    }
+
+    It "remembered models the other instance changed survive a save that left them alone" {
+        $path = "$sharedRoot/db-models.json"
+        $entry = sharedEntry a
+        writeAsOtherInstance $path @($entry + @{ models = @{ refine = 'r1'; implement = 'i1' } })
+        $db = loadLauncherDb $path
+        writeAsOtherInstance $path @($entry + @{ models = @{ refine = 'r2'; implement = 'i1' } })
+
+        saveDb $db $path
+
+        (loadDb $path)[0].models.refine | Should -Be 'r2'
+    }
+
+    It "after a save, the merged result is what the next save merges against" {
+        $path = "$sharedRoot/db-twice.json"
+        writeAsOtherInstance $path @((sharedEntry a))
+        $db = loadLauncherDb $path
+        writeAsOtherInstance $path @((sharedEntry a), (sharedEntry b))
+        saveDb $db $path
+        writeAsOtherInstance $path @((sharedEntry a))   # the other instance closes b
+
+        saveDb $db $path
+
+        @((loadDb $path).planFile) | Should -Be @("$sharedRoot/a.md")
+    }
+}
+
 Describe "loadLauncherDb" {
     It "drops entries whose planFile no longer exists" {
         $plansDir = ((New-Item -ItemType Directory "TestDrive:\plans-stale").FullName -replace '\\', '/').TrimEnd('/')
